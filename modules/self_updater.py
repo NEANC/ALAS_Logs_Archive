@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import requests
@@ -35,7 +36,6 @@ from modules.ps1_fragments import (
     generate_common_base_functions_ps1,
     generate_common_state_functions_ps1,
     generate_helper_argument_functions_ps1,
-    generate_helper_file_cleanup_functions_ps1,
     generate_helper_lifecycle_functions_ps1,
     generate_helper_retry_functions_ps1,
     generate_move_with_retry_ps1,
@@ -595,7 +595,6 @@ class SelfUpdater:
         ps1_content += generate_sha256_function_ps1()
         ps1_content += generate_common_state_functions_ps1()
         ps1_content += generate_helper_retry_functions_ps1()
-        ps1_content += generate_helper_file_cleanup_functions_ps1()
         ps1_content += generate_move_with_retry_ps1()
         ps1_content += generate_helper_lifecycle_functions_ps1()
         ps1_content += textwrap.dedent(r'''
@@ -666,7 +665,7 @@ class SelfUpdater:
         ps1_content = ps1_content.replace('{LOG_FILE}', self._ps_quote(paths['log_file']))
         ps1_content = ps1_content.replace('{UPDATE_PS1}', self._ps_quote(paths['update_ps1']))
 
-        paths['helper_ps1'].write_text(ps1_content, encoding='utf-8-sig')
+        paths['helper_ps1'].write_text(ps1_content, encoding='utf-8-sig', newline='\r\n')
 
     def _generate_update_ps1(self, paths: dict[str, Path]) -> None:
         """
@@ -718,14 +717,9 @@ class SelfUpdater:
                     }
                 }
 
-                if (Test-Path -LiteralPath $backup) {
-                    Set-UpdateStatus "replacing" "remove_old_backup" "删除旧备份文件: $backup" 50 "INFO"
-                    Remove-Item -LiteralPath $backup -Force -ErrorAction Stop
-                }
-
                 if (Test-Path -LiteralPath $target) {
                     Set-UpdateStatus "replacing" "move_target_to_backup" "备份当前程序: $target -> $backup" 55 "INFO"
-                    Move-WithRetry $target $backup 60
+                    Move-WithRetry $target $backup 60 $true
                 }
 
                 Set-UpdateStatus "replacing" "move_new_to_target" "替换为新版本: $newFile -> $target" 60 "INFO"
@@ -744,7 +738,7 @@ class SelfUpdater:
         ps1_content = ps1_content.replace('{STATE_FILE}', self._ps_quote(paths['state_file']))
         ps1_content = ps1_content.replace('{LOG_FILE}', self._ps_quote(paths['log_file']))
 
-        paths['update_ps1'].write_text(ps1_content, encoding='utf-8-sig')
+        paths['update_ps1'].write_text(ps1_content, encoding='utf-8-sig', newline='\r\n')
 
     # ── 静态工具方法 ──
 
@@ -985,9 +979,17 @@ class SelfUpdater:
             return False
 
         try:
-            if target.exists():
-                target.unlink()
-            backup_file.rename(target)
+            if backup_file.stat().st_dev == target.parent.stat().st_dev:
+                backup_file.replace(target)
+            else:
+                # 跨卷时先在目标目录生成可原子替换的副本。
+                with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+                    staged = Path(temp.name)
+                try:
+                    shutil.copy2(backup_file, staged)
+                    staged.replace(target)
+                finally:
+                    staged.unlink(missing_ok=True)
             logger.info(f"已回滚: {target}")
             if state.transition("rollback_done"):
                 return True
