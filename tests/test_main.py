@@ -208,10 +208,13 @@ class TestSelfUpdateE2E:
     """自更新端到端测试（通过 subprocess 调用）"""
 
     @pytest.fixture(autouse=True)
-    def _save_restore_argv(self):
-        old = sys.argv[:]
-        yield
-        sys.argv = old
+    def _isolated_program(self, tmp_path, monkeypatch):
+        """在独立目录运行入口，避免读写工作区的配置和更新状态。"""
+        root = Path(__file__).resolve().parents[1]
+        script = "ALAS_Logs_Archive.py"
+        (tmp_path / script).write_bytes((root / script).read_bytes())
+        monkeypatch.setenv("PYTHONPATH", str(root))
+        monkeypatch.chdir(tmp_path)
 
     @staticmethod
     def _run_subprocess(*args: str, timeout: int = 30, input_str: str = None):
@@ -273,26 +276,18 @@ class TestSelfUpdateE2E:
 
     def test_update_failed_without_state(self):
         """--update-failed 无状态文件时退出码为 1 并提示无法读取"""
-        ini_path = os.path.join(os.path.dirname(__file__), "..", "update_state.ini")
-        if os.path.exists(ini_path):
-            backup = ini_path + ".bak"
-            os.rename(ini_path, backup)
-            try:
-                result = self._run_subprocess("--update-failed", input_str="\n")
-                assert result.returncode == 1
-                assert "无法读取状态" in (result.stdout + result.stderr)
-            finally:
-                os.rename(backup, ini_path)
-        else:
-            result = self._run_subprocess("--update-failed", input_str="\n")
-            assert result.returncode == 1
-            assert "无法读取状态" in (result.stdout + result.stderr)
+        result = self._run_subprocess("--update-failed", input_str="\n")
+        assert result.returncode == 1
+        assert "无法读取状态" in (result.stdout + result.stderr)
 
     def test_retry_update_is_source_mode(self):
-        """--retry-update 在源码模式下跳过更新并正常退出"""
+        """--retry-update 走到源码模式检查，无需访问网络。"""
+        from modules.config_manager import ConfigManager
+
+        Path("config.ini").write_text(ConfigManager._build_default_config(), encoding="utf-8")
         result = self._run_subprocess("--retry-update")
-        # 源码模式下 SelfUpdater 打印警告后退出 1
-        assert result.returncode in (0, 1)
+        assert result.returncode == 1
+        assert "跳过更新检查" in result.stderr
 
 
 @mock.patch("ALAS_Logs_Archive.SelfUpdater.cleanup_self_update")
@@ -584,34 +579,20 @@ class TestHelpers:
 
     @mock.patch("modules.self_updater.SelfUpdater.rollback")
     @mock.patch("modules.self_updater.SelfUpdater.clean_update_cache")
-    def test_handle_update_state_pending_rollback(self, mock_clean, mock_rollback):
+    def test_handle_update_state_pending_rollback(self, mock_clean, mock_rollback, tmp_path, monkeypatch):
         """_handle_update_state 在 pending 状态时触发回滚并允许后续清理"""
         from modules.config_self_updater import UpdateState
 
         logger = logging.getLogger("test_hup")
         logger.setLevel(logging.DEBUG)
 
-        # 创建假状态文件
-        import configparser
+        monkeypatch.setattr(sys, 'argv', [str(tmp_path / 'app.exe')])
         state = UpdateState()
-        state["state"] = "downloaded_verified"
-        state["target"] = "fake.exe"
-        state["backup_file"] = "fake.backup.exe"
-        state["old_version"] = "v1.0.0"
-        state["new_version"] = "v2.0.0"
-        state["old_sha256"] = "00" * 32
-        state["new_sha256"] = "00" * 32
-        state.save()
+        assert state.transition("downloaded_verified")
 
-        try:
-            # mock_rollback 默认返回 Mock（真值），表示回滚成功
-            result = _handle_update_state(logger)
-            assert result is True
-            mock_rollback.assert_called_once()
-            # 清理统一由 _run_startup_cleanup 包装函数处理，此处不直接调用
-            mock_clean.assert_not_called()
-        finally:
-            state.delete()
+        assert _handle_update_state(logger) is True
+        mock_rollback.assert_called_once()
+        mock_clean.assert_not_called()
 
 
 class TestProcessExit:

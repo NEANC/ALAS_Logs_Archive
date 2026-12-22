@@ -272,6 +272,7 @@ def test_check_self_update_download_cache_falls_back_to_program_dir(monkeypatch,
     exe = tmp_path / 'program' / 'ALAS_Logs_Archive.exe'
     exe.parent.mkdir()
     exe.write_bytes(b'old')
+    monkeypatch.setattr(sys, 'argv', [str(exe)])
     downloaded = b'new version content'
     new_sha256 = hashlib.sha256(downloaded).hexdigest()
     captured = {}
