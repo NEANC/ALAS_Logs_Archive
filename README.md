@@ -52,7 +52,7 @@
 | `--compression`   | `-c`   | 压缩算法：`zstd` / `lzma` / `bzip2` | `-c lzma`                        |
 | `--level`         | `-l`   | 压缩等级按算法设置                        | `-l 9`                           |
 | `--mode`          | `-m`   | 存档模式（滚动 或 增量）            | `-m scroll` 或 `-m incremental`  |
-| `--workers`       | `-w`   | 压缩时的并发线程数                  | `-w 4`                           |
+| `--workers`       | `-w`   | 压缩时的并发线程数（1 至 32）       | `-w 4`                           |
 | `--save-logs`     | `-L`   | 日志文件输出控制                    | `-L false`                       |
 | `--decompress`    | `-d`   | 解压指定 ZIP 文件（需指定文件路径） | `-d "D:\ALAS_Logs\存档.zip"`     |
 | `--output`        | `-o`   | 解压输出目录（配合 `-d`）           | `-o "E:\ALAS_存档"`              |
@@ -81,7 +81,7 @@
 | `compression_algorithm` | 压缩算法（zstd、lzma 或 bzip2）     | `zstd`                      |
 | `compression_level`     | 压缩等级（范围见下文）              | `15`                        |
 | `archive_mode`          | 存档模式（滚动或增量）              | `incremental`               |
-| `max_workers`           | 压缩时的并发线程数                  | `1`                         |
+| `max_workers`           | 压缩时的并发线程数（1 至 32）       | `1`                         |
 | `save_logs`             | 日志文件输出控制                    | `true`                      |
 | `log_folder`            | 程序日志文件夹                      | `logs`                      |
 | `max_log_files`         | 保留的最大日志文件数                | `15`                        |

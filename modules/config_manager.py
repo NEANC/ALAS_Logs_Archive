@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from modules.config_migration import apply_migrations
-from modules.zip_compress import LEVEL_RANGES
+from modules.zip_compress import LEVEL_RANGES, MAX_WORKERS
 
 # 硬编码常量，供主入口导入
 CONFIG_FILE = "config.ini"
@@ -60,7 +60,7 @@ class ConfigManager:
         'zip.archive_mode': '归档模式：控制归档文件的创建方式\n'
                             '- scroll：滚动模式，当日多次运行时创建新归档文件\n'
                             '- incremental：增量模式，将文件追加到同一 ZIP 文件中',
-        'zip.max_workers': '最大工作线程数：压缩文件时使用的线程数',
+        'zip.max_workers': f'最大工作线程数：压缩时使用 1 至 {MAX_WORKERS} 个线程',
         'log.save_logs': '是否保存日志文件：控制是否将程序日志保存到本地文件',
         'log.log_folder': '日志保存文件夹',
         'log.max_log_files': '最大日志文件数：保留的程序日志文件的最大数量',
@@ -442,8 +442,8 @@ class ConfigManager:
             self._log('error', f"配置错误: 无效的归档模式 {self.archive_mode}")
             return False
 
-        if self.max_workers < 1:
-            self._log('error', f"配置错误: 无效的工作线程数 {self.max_workers}")
+        if not 1 <= self.max_workers <= MAX_WORKERS:
+            self._log('error', f"配置错误: 工作线程数需在 1-{MAX_WORKERS} 之间，当前为 {self.max_workers}")
             return False
 
         self._log('info', "配置验证通过")

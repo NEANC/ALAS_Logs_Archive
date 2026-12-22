@@ -639,7 +639,7 @@ class TestProcessExit:
 
 
 @pytest.mark.parametrize("dest,extra", [
-    ("out", ["-w", "0"]), ("out", ["-c", "bzip2", "-l", "22"]),
+    ("out", ["-w", "0"]), ("out", ["-w", "33"]), ("out", ["-c", "bzip2", "-l", "22"]),
     ("out", ["--update"]), ("out", ["-n", "../escape"]),
     ("src", []), ("src/error/archive", []),
 ])

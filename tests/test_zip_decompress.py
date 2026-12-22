@@ -196,3 +196,35 @@ def test_failed_crc_keeps_previous_file(tmp_path):
     with pytest.raises(zipfile.BadZipFile):
         decompress_archive(archive, tmp_path, logging.getLogger("test"))
     assert path.read_bytes() == b"old"
+
+
+def test_zstd_high_ratio_peak(tmp_path):
+    """高压缩比 Zstandard 帧不能先完整展开再切块。"""
+    import tracemalloc
+    from modules.zip_decompress import iter_entry
+
+    archive = tmp_path / "zstd.zip"
+    size = 16 * 1024 * 1024
+    compressor = zstd.ZstdCompressor(write_content_size=False, write_checksum=True)
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("a", compressor.compress(b"x" * size))
+    with zipfile.ZipFile(archive) as z:
+        tracemalloc.start()
+        try:
+            assert sum(map(len, iter_entry(z, z.getinfo("a")))) == size
+            assert tracemalloc.get_traced_memory()[1] < 2 * 1024 * 1024
+        finally:
+            tracemalloc.stop()
+
+
+@pytest.mark.parametrize("suffix", [b"", zstd.compress(b"")])
+def test_zstd_strict_frame_end(tmp_path, suffix):
+    """即使数据已完整输出也拒绝校验和缺字节或尾随空帧。"""
+    from modules.zip_decompress import iter_entry
+
+    frame = zstd.ZstdCompressor(write_checksum=True).compress(b"abcd" * 65536)
+    archive = tmp_path / "logs.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("a", frame + suffix if suffix else frame[:-1])
+    with zipfile.ZipFile(archive) as z, pytest.raises(ValueError):
+        list(iter_entry(z, z.getinfo("a")))

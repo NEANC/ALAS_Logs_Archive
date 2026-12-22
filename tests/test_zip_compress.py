@@ -347,3 +347,15 @@ def test_single_worker_does_not_hold_whole_batch(tmp_path):
         assert tracemalloc.get_traced_memory()[1] < 6 * 1024 * 1024
     finally:
         tracemalloc.stop()
+
+
+def test_parallel_input_budget(tmp_path, monkeypatch):
+    """并发读取的输入总量受限，大于单线程份额的文件走流式写入。"""
+    monkeypatch.setattr(compress, "LARGE_FILE_THRESHOLD", 1024)
+    paths = [tmp_path / f"test_{i}.log" for i in range(2)]
+    for path in paths:
+        path.write_bytes(b"x" * 600)
+    archive = tmp_path / "batch.zip"
+    archive_batch(paths, archive, workers=2)
+    with zipfile.ZipFile(archive) as z:
+        assert all(info.extract_version >= 45 for info in z.infolist())

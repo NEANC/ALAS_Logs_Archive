@@ -109,12 +109,24 @@ def iter_entry(zipf: zipfile.ZipFile, info: zipfile.ZipInfo, *, allow_raw: bool 
 
         if algo == "zstd":
             decoder = zstd.ZstdDecompressor().decompressobj()
-            # zstandard 的 decompressobj 不支持 max_length，限制每次送入的压缩数据。
-            while chunk and not decoder.eof:
-                data = decoder.decompress(chunk)
-                for offset in range(0, len(data), CHUNK_SIZE):
-                    yield data[offset:offset + CHUNK_SIZE]
-                chunk = src.read(1024)
+            # 按 RFC 8878 §3.1.1.2 每次只解一个块，保留 decompressobj 的帧尾检查。
+            frame_header = chunk + src.read(zstd.frame_header_size(chunk) - len(chunk))
+            decoder.decompress(frame_header)
+            while len(block_header := src.read(3)) == 3:
+                flags = int.from_bytes(block_header, "little")
+                # RLE 块只保存一个字节，其余块的长度在高 21 位。
+                size = 1 if (flags >> 1) & 3 == 1 else flags >> 3
+                if size > CHUNK_SIZE:
+                    raise ValueError(f"Zstandard 数据块过大: {info.filename}")
+                last = flags & 1
+                if last and zstd.get_frame_parameters(frame_header).has_checksum:
+                    size += 4
+                data = decoder.decompress(block_header + src.read(size))
+                if data:
+                    yield data
+                if last:
+                    break
+            chunk = src.read(1)
         else:
             decoder = bz2.BZ2Decompressor() if algo == "bzip2" else lzma.LZMADecompressor()
             while not decoder.eof and (chunk or not decoder.needs_input):

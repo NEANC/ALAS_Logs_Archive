@@ -26,7 +26,8 @@ LEVEL_RANGES = {
     'bzip2': (1, 9),
     'lzma': (0, 19),  # 0-9 常规模式, 10-19 是添加了 PRESET_EXTREME 的 0-9
 }
-# 单个文件超过此阈值时使用流式压缩直接写入 ZIP
+MAX_WORKERS = 32
+# 所有并发任务共享读入预算，超过单线程份额时直接流式写入 ZIP
 LARGE_FILE_THRESHOLD = 256 * 1024 * 1024  # 256MB
 
 
@@ -169,11 +170,12 @@ def _plan_entries(files, existing: zipfile.ZipFile | None) -> dict:
 def _write_entries(zipf, additions, snapshots, algorithm, level, max_workers, chunk_size, logger):
     """最多并发处理 max_workers 个小文件，大文件按顺序流式写入。"""
     small, large = [], []
+    read_limit = LARGE_FILE_THRESHOLD // min(max_workers, len(additions))
     total = 0
     for path in additions:
         size = snapshots[path][2]
         total += size
-        (large if size > LARGE_FILE_THRESHOLD else small).append(path)
+        (large if size > read_limit else small).append(path)
 
     logger.info(f"开始压缩 {len(additions)} 个文件（{format_size(total)}），使用 {max_workers} 个线程")
     if large:
@@ -216,8 +218,8 @@ def create_archive_generic(files: List[str], archive_path: str, compression_algo
     """对同目录临时归档完整校验后发布，只清理内容已确认且未变化的源文件。"""
     if not files:
         return
-    if max_workers < 1 or chunk_size < 1:
-        raise ValueError("线程数和读写块大小必须大于零")
+    if not 1 <= max_workers <= MAX_WORKERS or chunk_size < 1:
+        raise ValueError(f"线程数须为 1 至 {MAX_WORKERS}，读写块大小必须大于零")
     start = time.monotonic()
     snapshots = {path: _snapshot(path) for path in files}
     previous = _snapshot(archive_path) if os.path.exists(archive_path) else None
