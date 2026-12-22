@@ -6,6 +6,10 @@
 import logging
 import os
 import tempfile
+import zipfile
+
+from modules import zip_compress as compress
+from modules.zip_decompress import decompress_archive
 
 import pytest
 
@@ -210,3 +214,136 @@ class TestCreateArchive:
             archive_dir = os.path.join(tmpdir, "archive")
             create_archive([], archive_dir, "empty.zip", "bzip2", 9, "scroll", 1, 8192, logger)
             assert not os.path.exists(os.path.join(archive_dir, "empty.zip"))
+
+
+def archive_batch(files, archive, algo="zstd", workers=1):
+    """执行实际的增量归档。"""
+    compress.create_archive_generic([str(f) for f in files], str(archive), algo, 1,
+                                    workers, 8192, True, logging.getLogger("test"))
+
+
+def test_incremental_preserves_versions_and_deduplicates(tmp_path):
+    """同名同长度不同内容时保存两份，重复归档相同内容无需新增条目。"""
+    archive = tmp_path / "logs.zip"
+    log = tmp_path / "a.log"
+    log.write_bytes(b"old")
+    archive_batch([log], archive)
+    before = archive.read_bytes()
+    log.write_bytes(b"old")
+    archive_batch([log], archive)
+    assert not log.exists() and archive.read_bytes() == before
+    log.write_bytes(b"new")
+    other = tmp_path / "a_1.log"
+    other.write_bytes(b"other")
+    archive_batch([log, other], archive, "bzip2")
+    assert not log.exists() and not other.exists()
+    decompress_archive(archive, tmp_path, logging.getLogger("test"))
+    assert log.read_bytes() == b"old"
+    assert other.read_bytes() == b"other"
+    assert (tmp_path / "a_2.log").read_bytes() == b"new"
+
+
+def test_archive_rejects_its_own_input(tmp_path):
+    """增量归档绝不能成为自己的源文件。"""
+    archive = tmp_path / "inc.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("before", b"before")
+    saved = archive.read_bytes()
+    with pytest.raises(ValueError):
+        archive_batch([archive], archive)
+    assert archive.read_bytes() == saved
+
+
+def test_changed_after_compression(tmp_path, monkeypatch):
+    """压缩后仍在写入的源文件不能删除。"""
+    path = tmp_path / "live.log"
+    path.write_bytes(b"old")
+    real_compress = compress.compress_file
+
+    def append_later(*args):
+        """模拟日志程序在归档期间写入。"""
+        result = real_compress(*args)
+        with path.open("ab") as stream:
+            stream.write(b"new")
+        return result
+
+    monkeypatch.setattr(compress, "compress_file", append_later)
+    with pytest.raises(ValueError):
+        archive_batch([path], tmp_path / "test.zip")
+    assert path.read_bytes() == b"oldnew"
+
+
+def test_corrupt_duplicate_tail(tmp_path):
+    """完整比对重复条目，发现超过首块的损坏时保留源文件。"""
+    archive = tmp_path / "a.zip"
+    source = tmp_path / "old.log"
+    data = os.urandom(300000)
+    source.write_bytes(data)
+    archive_batch([source], archive)
+    source.write_bytes(data)
+    with zipfile.ZipFile(archive) as z:
+        last = z.start_dir - 1
+    content = bytearray(archive.read_bytes())
+    content[last] ^= 1
+    archive.write_bytes(content)
+    with pytest.raises(zipfile.BadZipFile):
+        archive_batch([source], archive)
+    assert source.read_bytes() == data and archive.read_bytes() == content
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_failed_write_preserves_old_archive(tmp_path, monkeypatch, large):
+    """写入一部分后失败，必须留下上一版归档和本次所有源文件。"""
+    archive = tmp_path / "test.zip"
+    first = tmp_path / "first.log"
+    first.write_bytes(b"first")
+    archive_batch([first], archive)
+    old = archive.read_bytes()
+    paths = [tmp_path / name for name in ("a.log", "b.log")]
+    for path in paths:
+        path.write_bytes(b"more data")
+    if large:
+        monkeypatch.setattr(compress, "LARGE_FILE_THRESHOLD", 1)
+    real_open = zipfile.ZipFile.open
+
+    def fail_second(z, name, mode="r", *args, **kwargs):
+        """模拟第二个条目发生写入故障。"""
+        if mode == "w" and getattr(name, "filename", name) == "b.log":
+            raise OSError("disk full")
+        return real_open(z, name, mode, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", fail_second)
+    with pytest.raises(OSError):
+        archive_batch(paths, archive)
+    assert archive.read_bytes() == old
+    assert set(tmp_path.iterdir()) == {archive, *paths}
+
+
+@pytest.mark.parametrize("algo", ["bzip2", "lzma", "zstd"])
+def test_stream_directly_to_zip64(tmp_path, monkeypatch, algo):
+    """走流式路径写入未知长度的 ZIP64 条目，解压结果逐字节相同。"""
+    monkeypatch.setattr(compress, "LARGE_FILE_THRESHOLD", 100)
+    data = os.urandom(50000)
+    path = tmp_path / "large.log"
+    path.write_bytes(data)
+    archive = tmp_path / "large.zip"
+    archive_batch([path], archive, algo)
+    with zipfile.ZipFile(archive) as z:
+        assert z.getinfo(path.name).extract_version >= 45
+    decompress_archive(archive, tmp_path, logging.getLogger("test"))
+    assert path.read_bytes() == data
+
+
+def test_single_worker_does_not_hold_whole_batch(tmp_path):
+    """单线程处理不可压缩数据时，峰值必须低于整批数据大小。"""
+    import tracemalloc
+
+    paths = [tmp_path / f"{i}.log" for i in range(12)]
+    for path in paths:
+        path.write_bytes(os.urandom(512 * 1024))
+    tracemalloc.start()
+    try:
+        archive_batch(paths, tmp_path / "batch.zip")
+        assert tracemalloc.get_traced_memory()[1] < 6 * 1024 * 1024
+    finally:
+        tracemalloc.stop()
