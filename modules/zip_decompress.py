@@ -5,7 +5,9 @@ import bz2
 import logging
 import lzma
 import os
-import shutil
+import tempfile
+from contextlib import closing
+from typing import Iterator
 import sys
 import zipfile
 
@@ -39,7 +41,7 @@ def decompress_archive(archive_path: str, output_dir: str, logger: logging.Logge
     由于本工具在归档时先压缩再存入ZIP（ZIP_STORED模式），
     直接用常规解压工具提取得到的将是压缩后的乱码数据，
     必须使用本函数才能正确还原。
-    单个文件超过 1GB 时自动启用流式解压。
+    全程分块解压，完整读取条目后再替换目标文件。
     包含 Zip Slip 路径穿越防护。
 
     Args:
@@ -66,84 +68,75 @@ def decompress_archive(archive_path: str, output_dir: str, logger: logging.Logge
         total_bytes = sum(info.file_size for info in entries)
         logger.info(f"归档中共有 {total_entries} 个文件（{total_bytes:,} bytes），开始解压")
 
-        pbar = make_byte_bar(total_bytes, desc="正在解压: ")
-        extracted_count = 0
-        skipped_count = 0
-        for info in entries:
-            output_path = os.path.join(output_dir, info.filename)
-
-            # Zip Slip 路径穿越防护
-            real_output_path = os.path.realpath(output_path)
-            if os.path.commonpath([real_output_dir, real_output_path]) != real_output_dir:
-                logger.warning(f"{os.path.basename(info.filename)} 文件解压路径异常: {output_path}")
-                logger.warning(f"应解压到: {real_output_path}")
-                logger.warning("已跳过该文件，请检查归档文件是否被篡改")
-                skipped_count += 1
+        extracted_count = skipped_count = 0
+        with closing(make_byte_bar(total_bytes, desc="正在解压: ")) as pbar:
+            for info in entries:
+                output_path = os.path.join(output_dir, info.filename)
+                real_output_path = os.path.realpath(output_path)
+                try:
+                    inside = os.path.commonpath([real_output_dir, real_output_path]) == real_output_dir
+                except ValueError:
+                    inside = False
+                if not inside:
+                    logger.warning(f"文件解压路径异常，已跳过该文件: {info.filename}")
+                    skipped_count += 1
+                else:
+                    if os.path.normcase(real_output_path) == os.path.normcase(os.path.realpath(archive_path)):
+                        raise ValueError("解压目标不能覆盖归档本身")
+                    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+                    _decompress_entry_streaming(zipf, info, output_path, logger)
+                    extracted_count += 1
                 pbar.update(info.file_size)
-                pbar.set_description(f"正在解压 (已跳过 {skipped_count} 个文件)")
-                continue
-
-            parent_dir = os.path.dirname(output_path)
-            if parent_dir and not os.path.exists(parent_dir):
-                os.makedirs(parent_dir)
-
-            # 使用流式解压
-            _decompress_entry_streaming(zipf, info, output_path, logger)
-
-            extracted_count += 1
-            pbar.update(info.file_size)
-            pbar.set_description(f"正在解压 ({os.path.basename(info.filename)})")
-
-        pbar.close()
+                pbar.set_description(f"正在解压 ({os.path.basename(info.filename)})", refresh=False)
 
     logger.info(f"解压完成，共 {extracted_count} 个文件，输出到: {output_dir}")
     if skipped_count:
         logger.warning(f"共跳过 {skipped_count} 个异常文件")
 
 
-def _decompress_entry_streaming(zipf: zipfile.ZipFile, info: zipfile.ZipInfo,
-                                 output_path: str, logger: logging.Logger) -> None:
-    """流式解压：分块读取 ZIP 条目并流式解压写入
-
-    通过 magic bytes 检测压缩算法。
-    ZSTD:  \x28\xB5\x2F\xFD   BZIP2: BZh   XZ: \xFD\x37\x7A\x58\x5A\x00
-
-    Args:
-        zipf: 已打开的 ZipFile 对象
-        info: ZIP 条目信息
-        output_path: 输出文件路径
-        logger: 日志记录器
-    """
-    # 读 magic bytes 检测算法（6 字节）
-    with zipf.open(info, 'r') as src:
-        magic = src.read(6)
-    algo = _detect_compression_algorithm(magic)
-    logger.debug(f"确认文件: {os.path.basename(info.filename)} 的压缩算法为: {algo}，将文件解压到: {output_path}")
-
-    # 重新打开，流式解压写入
-    with zipf.open(info, 'r') as src, open(output_path, 'wb') as dst:
-        if algo == "zstd":
-            zstd.ZstdDecompressor().copy_stream(src, dst, read_size=CHUNK_SIZE, write_size=CHUNK_SIZE)
-        elif algo in ("bzip2", "lzma"):
-            decompressor = (bz2.BZ2Decompressor() if algo == "bzip2"
-                            else lzma.LZMADecompressor())
-            while True:
+def iter_entry(zipf: zipfile.ZipFile, info: zipfile.ZipInfo, *, allow_raw: bool = True) -> Iterator[bytes]:
+    """解码单个条目，检查 ZIP 校验和以及内部压缩流的结束位置。"""
+    with zipf.open(info) as src:
+        chunk = src.read(6)
+        algo = _detect_compression_algorithm(chunk)
+        if algo == "none":
+            if not allow_raw:
+                raise ValueError(f"未知压缩格式: {info.filename}")
+            while chunk:
+                yield chunk
                 chunk = src.read(CHUNK_SIZE)
-                if not chunk:
-                    break
-                try:
-                    data = decompressor.decompress(chunk)
-                    if data:
-                        dst.write(data)
-                except EOFError:
-                    break
-            # 刷出解压器内部缓冲的尾部数据
-            try:
-                tail = decompressor.decompress(b'')
-                if tail:
-                    dst.write(tail)
-            except EOFError:
-                pass
+            return
+
+        if algo == "zstd":
+            decoder = zstd.ZstdDecompressor().decompressobj()
+            # zstandard 的 decompressobj 不支持 max_length，限制每次送入的压缩数据。
+            while chunk and not decoder.eof:
+                data = decoder.decompress(chunk)
+                for offset in range(0, len(data), CHUNK_SIZE):
+                    yield data[offset:offset + CHUNK_SIZE]
+                chunk = src.read(1024)
         else:
-            # 未压缩：直接流式复制
-            shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
+            decoder = bz2.BZ2Decompressor() if algo == "bzip2" else lzma.LZMADecompressor()
+            while not decoder.eof and (chunk or not decoder.needs_input):
+                data = decoder.decompress(chunk, max_length=CHUNK_SIZE)
+                if data:
+                    yield data
+                chunk = src.read(CHUNK_SIZE) if decoder.eof or decoder.needs_input else b""
+
+        if not decoder.eof or decoder.unused_data or chunk:
+            raise ValueError(f"压缩流截断或存在多余数据: {info.filename}")
+
+
+def _decompress_entry_streaming(zipf: zipfile.ZipFile, info: zipfile.ZipInfo,
+                                output_path: str, logger: logging.Logger) -> None:
+    """先在输出目录写入临时文件，成功后再原子替换原文件。"""
+    logger.debug(f"正在解压 {info.filename} 到 {output_path}")
+    fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(output_path))
+    try:
+        with os.fdopen(fd, "wb") as dst:
+            for data in iter_entry(zipf, info):
+                dst.write(data)
+        os.replace(temp_path, output_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
