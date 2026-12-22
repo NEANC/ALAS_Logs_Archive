@@ -147,15 +147,28 @@ def _entry_matches(zipf: zipfile.ZipFile, name: str, path: str) -> bool:
         return matches and not source.read(1)
 
 
-def _plan_entries(files, existing: zipfile.ZipFile | None) -> dict:
+def _plan_entries(files, existing: zipfile.ZipFile | None) -> tuple[dict, dict]:
     """复用相同条目，为内容不同的同名日志保留互不冲突的文件名。"""
     used = {name.casefold() for name in existing.namelist()} if existing else set()
     reserved = {os.path.basename(path).casefold() for path in files}
-    additions = {}
+    additions, reused = {}, {}
+    versions = {}
+    if existing:
+        for info in existing.infolist():
+            if info.comment.startswith(b"ALAS:"):
+                versions.setdefault(info.comment, []).append(info.filename)
     for path in files:
         name = os.path.basename(path)
-        if existing and name in existing.NameToInfo and _entry_matches(existing, name, path):
-            continue
+        if existing:
+            candidates = versions.get(b"ALAS:" + name.encode("utf-8"), [])
+            if name in existing.NameToInfo:
+                candidates = [name, *candidates]
+            for candidate in candidates:
+                if _entry_matches(existing, candidate, path):
+                    reused[path] = candidate
+                    break
+            if path in reused:
+                continue
         stem, ext = os.path.splitext(name)
         candidate = name
         counter = 0
@@ -164,7 +177,7 @@ def _plan_entries(files, existing: zipfile.ZipFile | None) -> dict:
             candidate = f"{stem}_{counter}{ext}"
         used.add(candidate.casefold())
         additions[path] = candidate
-    return additions
+    return additions, reused
 
 
 def _write_entries(zipf, additions, snapshots, algorithm, level, max_workers, chunk_size, logger):
@@ -229,9 +242,9 @@ def create_archive_generic(files: List[str], archive_path: str, compression_algo
         if not incremental_mode:
             raise FileExistsError(archive_path)
         with zipfile.ZipFile(archive_path) as existing:
-            additions = _plan_entries(snapshots, existing)
+            additions, reused = _plan_entries(snapshots, existing)
     else:
-        additions = _plan_entries(snapshots, None)
+        additions, reused = _plan_entries(snapshots, None)
 
     if additions:
         fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(archive_path) or ".", suffix=".tmp")
@@ -243,9 +256,13 @@ def create_archive_generic(files: List[str], archive_path: str, compression_algo
             level = _normalize_level(algorithm, compression_level)
             with zipfile.ZipFile(temp_path, "a" if previous else "w") as z:
                 total = _write_entries(z, additions, snapshots, algorithm, level, max_workers, chunk_size, logger)
+                for path, name in additions.items():
+                    original = os.path.basename(path)
+                    if name != original:
+                        z.getinfo(name).comment = b"ALAS:" + original.encode("utf-8")
             with zipfile.ZipFile(temp_path) as z:
                 for path in snapshots:
-                    name = additions.get(path, os.path.basename(path))
+                    name = additions.get(path) or reused[path]
                     if not _entry_matches(z, name, path):
                         raise ValueError(f"归档内容与源文件不符: {path}")
             current = _snapshot(archive_path) if os.path.exists(archive_path) else None

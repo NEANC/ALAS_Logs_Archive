@@ -359,3 +359,31 @@ def test_parallel_input_budget(tmp_path, monkeypatch):
     archive_batch(paths, archive, workers=2)
     with zipfile.ZipFile(archive) as z:
         assert all(info.extract_version >= 45 for info in z.infolist())
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_incremental_retry_reuses_only_its_own_numbered_entry(tmp_path, monkeypatch, large):
+    """同名冲突重试时复用自动编号，保留用户自有的同内容编号文件。"""
+    if large:
+        monkeypatch.setattr(compress, "LARGE_FILE_THRESHOLD", 1)
+    archive = tmp_path / "data.zip"
+    log = tmp_path / "日志.log"
+    user_file = tmp_path / "日志_1.log"
+    log.write_bytes(b"old")
+    user_file.write_bytes(b"new")
+    archive_batch([log, user_file], archive)
+    log.write_bytes(b"new")
+    archive_batch([log], archive)
+    with zipfile.ZipFile(archive) as z:
+        assert set(z.namelist()) == {"日志.log", "日志_1.log", "日志_2.log"}
+    saved = archive.read_bytes()
+    log.write_bytes(b"new")
+    archive_batch([log], archive)
+    assert archive.read_bytes() == saved
+    log.write_bytes(b"new")
+    extra = tmp_path / "other.txt"
+    extra.write_bytes(b"additional")
+    archive_batch([log, extra], archive)
+    with zipfile.ZipFile(archive) as z:
+        assert len(z.infolist()) == 4
+    assert not log.exists() and not extra.exists()
