@@ -31,3 +31,17 @@ def test_nonempty_directory_is_not_erased(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         helper.main()
     assert exc.value.code != 0 and saved.read_bytes() == b"keep"
+
+
+def test_verify_requires_exact_file_set(tmp_path):
+    """额外文件及非标准 GUI 文件丢失都必须使端到端验证失败。"""
+    note = tmp_path / "notes_gui.txt"
+    note.write_bytes(b"retain")
+    manifest = {note.name: {"sha256": helper.sha256_file(note)}, f"{helper.DATES[1]}_gui.txt": {}}
+    assert helper.verify_decompression(str(tmp_path), manifest)
+    extra = tmp_path / "unexpected.log"
+    extra.write_bytes(b"unexpected")
+    assert not helper.verify_decompression(str(tmp_path), manifest)
+    extra.unlink()
+    note.unlink()
+    assert not helper.verify_decompression(str(tmp_path), manifest)
