@@ -33,20 +33,22 @@ class ColoredConsoleFormatter(logging.Formatter):
         return f"{color}{result}{colorama.Style.RESET_ALL}"
 
 
-def cleanup_old_logs(log_folder: str, max_files: int, logger: Optional[logging.Logger] = None) -> None:
+def cleanup_old_logs(log_folder: str, max_files: int, logger: Optional[logging.Logger] = None,
+                     current_path: Optional[str] = None) -> None:
     """清理旧的日志文件，保留最新的 max_files 个文件
 
     Args:
         log_folder: 日志文件夹路径
         max_files: 保留的最大日志文件数量
         logger: 日志记录器（可选）
+        current_path: 当前写入的日志始终优先保留
     """
     if not os.path.exists(log_folder):
         return
 
     log_files = []
     for filename in os.listdir(log_folder):
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.log", filename):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_ALAS_Logs_Archive\.log", filename):
             continue
 
         file_path = os.path.join(log_folder, filename)
@@ -60,7 +62,7 @@ def cleanup_old_logs(log_folder: str, max_files: int, logger: Optional[logging.L
             logger.debug(f"日志文件数量 {len(log_files)} 未超过限制 {max_files}，无需清理")
         return
 
-    log_files.sort(key=lambda x: x[1], reverse=True)
+    log_files.sort(key=lambda x: (x[0] == current_path, x[1]), reverse=True)
     files_to_delete = log_files[max_files:]
 
     deleted_count = 0
@@ -108,7 +110,7 @@ def setup_logger(log_folder: str = "logs", max_log_files: int = 15, log_level: i
         if not os.path.exists(log_folder):
             os.makedirs(log_folder)
 
-        log_filename = f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.log"
+        log_filename = f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_ALAS_Logs_Archive.log"
         log_file_path = os.path.join(log_folder, log_filename)
 
         file_handler = logging.FileHandler(log_file_path, encoding="utf-8")
@@ -116,6 +118,6 @@ def setup_logger(log_folder: str = "logs", max_log_files: int = 15, log_level: i
         file_formatter = logging.Formatter(LOG_FILE_FORMAT, datefmt="%Y-%m-%d %H:%M:%S")
         file_handler.setFormatter(file_formatter)
         logger.addHandler(file_handler)
-        cleanup_old_logs(log_folder, max_log_files, logger)
+        cleanup_old_logs(log_folder, max_log_files, logger, log_file_path)
 
     return logger
