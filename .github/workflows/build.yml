@@ -142,9 +142,9 @@ jobs:
 
       # 写入版本号到源码
       - name: Update version
-        shell: powershell
+        shell: pwsh
         run: |
-          (Get-Content modules/version.py) -replace '^(VERSION = )".*"', '${1}"${{ needs.meta.outputs.tag }}"' | Set-Content modules/version.py
+          (Get-Content modules/version.py -Encoding utf8) -replace '^(VERSION = )".*"', '${1}"${{ needs.meta.outputs.tag }}"' | Set-Content modules/version.py -Encoding utf8
           Select-String -Path modules/version.py -Pattern '^VERSION\b'
 
       # 检查当前 Python 版本
@@ -189,9 +189,9 @@ jobs:
 
       # 使用 Nuitka 编译为可执行文件
       - name: Build Executable with Nuitka
-        uses: Nuitka/Nuitka-Action@main
+        uses: Nuitka/Nuitka-Action@v1.5
         with:
-          nuitka-version: main
+          nuitka-version: '4.3'
           script-name: ALAS_Logs_Archive.py
           mode: onefile
           windows-console-mode: force
@@ -205,7 +205,7 @@ jobs:
           enable-plugins: upx
           upx-binary: upx
           onefile-no-compression: true
-          module-parameter: --include-windows-runtime-dlls=no
+          include-windows-runtime-dlls: "no"
 
       # 上传 Nuitka 编译的可执行文件
       - name: Upload Nuitka artifact
@@ -227,9 +227,9 @@ jobs:
 
       # 写入版本号到源码
       - name: Update version
-        shell: powershell
+        shell: pwsh
         run: |
-          (Get-Content modules/version.py) -replace '^(VERSION = )".*"', '${1}"${{ needs.meta.outputs.tag }}"' | Set-Content modules/version.py
+          (Get-Content modules/version.py -Encoding utf8) -replace '^(VERSION = )".*"', '${1}"${{ needs.meta.outputs.tag }}"' | Set-Content modules/version.py -Encoding utf8
           Select-String -Path modules/version.py -Pattern '^VERSION\b'
 
       # 检查当前 Python 版本
@@ -285,10 +285,16 @@ jobs:
           path: dist/ALAS_Logs_Archive.exe
           retention-days: 1
 
+  test-executables:
+    needs: [meta, build-nuitka, build-pyinstaller]
+    uses: ./.github/workflows/e2e_build_test.yml
+    with:
+      tag: ${{ needs.meta.outputs.tag }}
+
   # 发布步骤
   release:
     name: Publish Release
-    needs: [meta, build-nuitka, build-pyinstaller]
+    needs: [meta, test-executables]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
@@ -330,6 +336,8 @@ jobs:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: ${{ needs.meta.outputs.tag }}
           body_path: release/CHANGELOG.md
+          fail_on_unmatched_files: true
           files: |
-            release/*.exe
+            release/ALAS_Logs_Archive-Nuitka-${{ needs.meta.outputs.tag }}.exe
+            release/ALAS_Logs_Archive-PyInstaller-${{ needs.meta.outputs.tag }}.exe
           prerelease: ${{ needs.meta.outputs.prerelease != 'false' }}
