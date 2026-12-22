@@ -2,6 +2,7 @@
 # -_- coding: utf-8 -_-
 
 import os
+import re
 import logging
 import colorama
 from datetime import datetime
@@ -45,7 +46,7 @@ def cleanup_old_logs(log_folder: str, max_files: int, logger: Optional[logging.L
 
     log_files = []
     for filename in os.listdir(log_folder):
-        if not filename.endswith(".log"):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.log", filename):
             continue
 
         file_path = os.path.join(log_folder, filename)
@@ -107,8 +108,6 @@ def setup_logger(log_folder: str = "logs", max_log_files: int = 15, log_level: i
         if not os.path.exists(log_folder):
             os.makedirs(log_folder)
 
-        cleanup_old_logs(log_folder, max_log_files, logger)
-
         log_filename = f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.log"
         log_file_path = os.path.join(log_folder, log_filename)
 
@@ -117,5 +116,6 @@ def setup_logger(log_folder: str = "logs", max_log_files: int = 15, log_level: i
         file_formatter = logging.Formatter(LOG_FILE_FORMAT, datefmt="%Y-%m-%d %H:%M:%S")
         file_handler.setFormatter(file_formatter)
         logger.addHandler(file_handler)
+        cleanup_old_logs(log_folder, max_log_files, logger)
 
     return logger

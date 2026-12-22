@@ -5,7 +5,6 @@ import argparse
 import ctypes
 import logging
 import os
-import re
 import sys
 import time
 from datetime import datetime
@@ -15,7 +14,7 @@ from typing import List
 
 import colorama
 
-from modules.alas_logger_processor import delete_error_folder, delete_gui_files
+from modules.alas_logger_processor import GUI_FILENAME, delete_error_folder, delete_gui_files
 from modules.config_manager import CONFIG_FILE, ConfigManager
 from modules.download_manager import download_with_progress
 from modules.logger_manager import setup_logger
@@ -60,8 +59,6 @@ def get_files_to_archive(target_folder: str, current_date: str, logger: logging.
         logger.warning(f"目标文件夹不存在: {target_folder}")
         return []
 
-    gui_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}_gui\.txt$")
-    current_date_pattern = re.compile(f"^{re.escape(current_date)}_")
     files_to_archive = []
 
     for item in os.listdir(target_folder):
@@ -70,10 +67,10 @@ def get_files_to_archive(target_folder: str, current_date: str, logger: logging.
         if os.path.isdir(item_path):
             continue
 
-        if gui_pattern.match(item):
+        if GUI_FILENAME.fullmatch(item):
             continue
 
-        if current_date_pattern.match(item):
+        if item.startswith(f"{current_date}_"):
             continue
 
         files_to_archive.append(item_path)
@@ -115,7 +112,10 @@ def parse_command_line_args() -> argparse.Namespace:
     parser.add_argument("--self-update-cleanup", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--self-update-parent-pid", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("zipfile", nargs="?", default=None, help=argparse.SUPPRESS)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if (args.update or args.update_force) and (args.target or args.archive or args.decompress or args.zipfile):
+        parser.error("更新参数不能与归档目录或解压参数同时使用")
+    return args
 
 
 def _handle_decompress(archive_path: str, output_dir: str, save_logs: bool = False,
@@ -136,10 +136,10 @@ def _handle_decompress(archive_path: str, output_dir: str, save_logs: bool = Fal
         decompress_archive(archive_path, output_dir, logger)
     except KeyboardInterrupt:
         logger.warning("捕获到Ctrl+C，终止运行")
-        sys.exit(0)
+        sys.exit(130)
     except Exception as e:
         logger.error(f"解压失败: {e}")
-        raise
+        sys.exit(1)
 
 
 def _handle_update_state(logger: logging.Logger) -> bool:
@@ -368,116 +368,75 @@ def main():
         _handle_decompress(archive, output, save_logs=save_logs_arg, console_level=console_lvl)
         return
 
-    # CLI 模式：-t 和 -a 均提供时，直接使用 CLI 参数，不依赖配置文件
+    # 纯 CLI 仍保持独立默认值，校验规则与配置文件模式共享。
     cli_only = bool(args.target and args.archive)
+    config_mgr = ConfigManager(CONFIG_FILE if cli_only else _resolve_config_path())
     if cli_only:
-        save_logs = args.save_logs.lower() == "true" if args.save_logs else False
-        log_folder = "logs"
-        max_log_files = 15
-        log_level = getattr(logging, args.console_level) if args.console_level else logging.INFO
-
-        logger = setup_logger(log_folder, max_log_files, log_level, save_logs)
-        logger.debug(f"版本号: {VERSION}")
-
-        # CLI 也是正常启动入口，需执行启动兜底清理
-        _run_startup_cleanup(logger)
-
-        target_folder = args.target
-        archive_folder = args.archive
-        archive_name_format = args.name if args.name else "存档"
-        compression_algorithm = args.compression if args.compression else "zstd"
-        compression_level = args.level if args.level is not None else 9
-        archive_mode = args.mode if args.mode else "scroll"
-        max_workers = args.workers if args.workers is not None else 1
+        config_mgr.save_logs = False
+        config_mgr.archive_mode = "scroll"
+        config_mgr.compression_level = 9
     else:
-        config_path = _resolve_config_path()
-        config_mgr = ConfigManager(config_path)
         config_mgr.load()
-        log_folder = config_mgr.log_folder
-        max_log_files = config_mgr.max_log_files
-        log_level = config_mgr.log_level
-        save_logs = config_mgr.save_logs
 
-        # 命令行参数覆盖配置文件
-        if args.console_level:
-            log_level = getattr(logging, args.console_level)
-        if args.save_logs:
-            save_logs = args.save_logs.lower() == "true"
+    for option, value in (
+        ("target_folder", args.target), ("archive_folder", args.archive),
+        ("archive_name_format", args.name), ("compression_algorithm", args.compression),
+        ("compression_level", args.level), ("archive_mode", args.mode), ("max_workers", args.workers),
+    ):
+        if value is not None:
+            setattr(config_mgr, option, value)
+    if args.console_level:
+        config_mgr.log_level = getattr(logging, args.console_level)
+    if args.save_logs:
+        config_mgr.save_logs = args.save_logs == "true"
 
-        logger = setup_logger(log_folder, max_log_files, log_level, save_logs)
-        # 日志系统就绪，注入 ConfigManager
-        config_mgr.set_logger(logger)
+    update_only = args.update or args.update_force
+    if not update_only and not config_mgr.validate():
+        sys.exit(1)
+    logger = setup_logger(config_mgr.log_folder, config_mgr.max_log_files,
+                          config_mgr.log_level, config_mgr.save_logs)
+    config_mgr.set_logger(logger)
+    is_bundled, package_type = detect_package_type()
+    logger.debug(f"版本号: {VERSION}")
 
-        # 检测运行环境
-        is_bundled, package_type = detect_package_type()
-        logger.debug(f"版本号: {VERSION}")
+    if update_only:
+        if is_bundled:
+            try:
+                updater = _build_updater(logger, config_mgr, is_bundled, package_type)
+                if updater.check_self_update(force=args.update_force):
+                    logger.info("已将新版本下载到临时文件夹，即将退出以完成更新...")
+                    sys.exit(0)
+            except Exception as e:
+                logger.error(f"自更新检查失败: {e}")
+        input("\n按任意键退出...")
+        sys.exit(0)
 
-        # ── 仅检查自身更新 / 强制更新模式 ──
-        if args.update or args.update_force:
-            if is_bundled:
-                try:
-                    updater = _build_updater(logger, config_mgr, is_bundled, package_type)
-                    if updater.check_self_update(force=args.update_force):
-                        logger.info("已将新版本下载到临时文件夹，即将退出以完成更新...")
-                        sys.exit(0)
-                except Exception as e:
-                    logger.error(f"自更新检查失败: {e}")
-            input("\n按任意键退出...")
-            sys.exit(0)
-
-        # ── 正常启动：清理上次更新残留 ──
-        _run_startup_cleanup(logger)
-
-        target_folder = args.target if args.target else config_mgr.target_folder
-        archive_folder = args.archive if args.archive else config_mgr.archive_folder
-        archive_name_format = args.name if args.name else config_mgr.archive_name_format
-        compression_algorithm = args.compression if args.compression else config_mgr.compression_algorithm
-        compression_level = args.level if args.level is not None else config_mgr.compression_level
-        archive_mode = args.mode if args.mode else config_mgr.archive_mode
-        max_workers = args.workers if args.workers is not None else config_mgr.max_workers
-
-        # 将 CLI 覆盖值写入 ConfigManager，供 validate() 统一校验
-        config_mgr.target_folder = target_folder
-        config_mgr.archive_folder = archive_folder
-        config_mgr.compression_algorithm = compression_algorithm
-        config_mgr.compression_level = compression_level
-        config_mgr.archive_mode = archive_mode
-        config_mgr.max_workers = max_workers
-
-        if not config_mgr.validate():
+    _run_startup_cleanup(logger)
+    target_folder = config_mgr.target_folder
+    current_date = datetime.now().strftime("%Y-%m-%d")
+    try:
+        if not config_mgr.save_logs:
+            logger.warning("日志仅控制台输出")
+        logger.info(f"目标文件夹: {target_folder}")
+        logger.info(f"归档文件夹: {config_mgr.archive_folder}")
+        if not os.path.isdir(target_folder):
+            logger.error(f"目标文件夹不存在: {target_folder}")
             sys.exit(1)
 
-    chunk_size = CHUNK_SIZE
-    current_date = datetime.now().strftime("%Y-%m-%d")
-
-    try:
-        if not save_logs:
-            logger.warning("日志仅控制台输出")
-
-        logger.info(f"目标文件夹: {target_folder}")
-        logger.info(f"归档文件夹: {archive_folder}")
-
-        # 目标文件夹检查（避免下游函数各自重复打印）
-        if not os.path.exists(target_folder):
-            logger.warning(f"目标文件夹不存在: {target_folder}")
-            logger.info("没有文件需要归档")
-            return
-
-        mode_display = "增量" if archive_mode == "incremental" else "滚动"
+        mode_display = "增量" if config_mgr.archive_mode == "incremental" else "滚动"
         logger.info(f"归档模式: {mode_display}")
-
         delete_gui_files(target_folder, current_date, logger)
         delete_error_folder(target_folder, logger)
-
         files_to_archive = get_files_to_archive(target_folder, current_date, logger)
-        create_archive(files_to_archive, archive_folder, archive_name_format, compression_algorithm, compression_level, archive_mode, max_workers, chunk_size, logger)
-
+        create_archive(files_to_archive, config_mgr.archive_folder, config_mgr.archive_name_format,
+                       config_mgr.compression_algorithm, config_mgr.compression_level,
+                       config_mgr.archive_mode, config_mgr.max_workers, CHUNK_SIZE, logger)
     except KeyboardInterrupt:
         logger.warning("捕获到Ctrl+C，终止运行")
-        sys.exit(0)
+        sys.exit(130)
     except Exception as e:
         logger.error(f"程序执行出错: {e}")
-        raise
+        sys.exit(1)
 
     # ── 主流程完成后：自动检查更新 ──
     if not cli_only and is_bundled and config_mgr.self_update_enabled:

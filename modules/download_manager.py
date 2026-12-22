@@ -35,7 +35,6 @@ def download_with_progress(url: str, save_path: str, proxy: str,
                           timeout=120, stream=True) as response:
             response.raise_for_status()
             total_size = int(response.headers.get('Content-Length', 0))
-            downloaded = 0
 
             with open(save_path, 'wb') as f:
                 with make_byte_bar(total_size, desc=f"下载 {file_name}") as pbar:
@@ -43,7 +42,6 @@ def download_with_progress(url: str, save_path: str, proxy: str,
                         if chunk:
                             f.write(chunk)
                             chunk_len = len(chunk)
-                            downloaded += chunk_len
                             if total_size > 0:
                                 pbar.update(chunk_len)
 

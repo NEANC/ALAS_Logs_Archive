@@ -147,3 +147,34 @@ max_workers = 0
         mgr = ConfigManager(str(config_path))
         mgr.load()
         assert mgr.validate() is False
+
+
+def test_bom_config_preserves_values_and_migrations(tmp_path):
+    """Windows 带 BOM 的配置补全后再次读取仍保留自定义值和迁移标记。"""
+    path = tmp_path / "config.ini"
+    path.write_text(_CONFIG_HEAD + "archive_name_format = 记录\n[__migrations__]\n7 = done\n",
+                    encoding="utf-8-sig")
+    for _ in range(2):
+        mgr = ConfigManager(str(path)).load()
+        assert mgr.target_folder == r"C:\test"
+        assert mgr.archive_name_format == "记录"
+        assert mgr.config.get("__migrations__", "7") == "done"
+
+
+def test_unreadable_config_is_not_replaced(tmp_path):
+    """未能修复的配置文件应保留供用户检查。"""
+    path = tmp_path / "config.ini"
+    data = b"[settings\ntarget_folder = important\n"
+    path.write_bytes(data)
+    with pytest.raises(SystemExit) as exc:
+        ConfigManager(str(path)).load()
+    assert exc.value.code != 0 and path.read_bytes() == data
+
+
+def test_config_rejects_overlapping_paths(tmp_path):
+    """使用规范路径判断别名与清理目录的重叠。"""
+    mgr = ConfigManager(str(tmp_path / "config.ini"))
+    mgr.target_folder = str(tmp_path)
+    for dest in ("child/..", "error", "error/sub"):
+        mgr.archive_folder = str(tmp_path / dest)
+        assert not mgr.validate()

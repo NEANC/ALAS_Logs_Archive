@@ -431,6 +431,7 @@ def test_decompress_entry_runs_startup_cleanup(
 def test_cli_entry_runs_startup_cleanup(
         mock_info, mock_logger, mock_cleanup, monkeypatch, tmp_path):
     """CLI 入口（-t 与 -a）应先执行启动兜底清理。"""
+    (tmp_path / "target").mkdir()
     monkeypatch.setattr(sys, "argv", [
         str(tmp_path / "ALAS_Logs_Archive.py"),
         "-t", str(tmp_path / "target"),
@@ -635,3 +636,40 @@ class TestProcessExit:
         monkeypatch.setattr("ALAS_Logs_Archive._is_process_running", lambda pid: True)
         assert wait_for_process_exit(
             1234, logging.getLogger("test"), timeout_seconds=0.05, poll_interval=0.01) is False
+
+
+@pytest.mark.parametrize("dest,extra", [
+    ("out", ["-w", "0"]), ("out", ["-c", "bzip2", "-l", "22"]),
+    ("out", ["--update"]), ("out", ["-n", "../escape"]),
+    ("src", []), ("src/error/archive", []),
+])
+def test_validate_cli_before_cleanup(tmp_path, monkeypatch, dest, extra):
+    """参数或目录有误时拒绝启动，不能先清理日志。"""
+    target = tmp_path / "src"
+    (target / "error").mkdir(parents=True)
+    sentinel = target / "error" / "existing.zip"
+    sentinel.write_bytes(b"old")
+    gui = target / "2000-01-01_gui.txt"
+    gui.write_bytes(b"gui")
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "app.py"), "-t", str(target),
+                                     "-a", str(tmp_path / dest), *extra])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code != 0
+    assert gui.exists() and sentinel.read_bytes() == b"old"
+
+
+def test_cli_reports_archive_failure(tmp_path, monkeypatch):
+    """已有损坏归档时返回失败并保留全部数据。"""
+    target, out = tmp_path / "src", tmp_path / "archive"
+    target.mkdir()
+    out.mkdir()
+    log, archive = target / "data.log", out / "existing.zip"
+    log.write_bytes(b"log")
+    archive.write_bytes(b"bad archive")
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "app.py"), "-t", str(target),
+                                     "-a", str(out), "-m", "incremental", "-n", "existing"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code != 0
+    assert log.read_bytes() == b"log" and archive.read_bytes() == b"bad archive"

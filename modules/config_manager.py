@@ -6,9 +6,11 @@ import logging
 import os
 import re
 import sys
+from pathlib import Path
 from typing import Optional
 
 from modules.config_migration import apply_migrations
+from modules.zip_compress import LEVEL_RANGES
 
 # 硬编码常量，供主入口导入
 CONFIG_FILE = "config.ini"
@@ -160,7 +162,7 @@ class ConfigManager:
         """重建配置文件，保留所有已有值，仅补充缺失的模板键"""
         lines = []
         for section in self.config.sections():
-            if section.upper() == 'DEFAULT' or section == '__migrations__':
+            if section.upper() == 'DEFAULT':
                 continue
             lines.append(f'[{section}]')
             template = self.DEFAULT_SECTIONS.get(section, {})
@@ -206,15 +208,10 @@ class ConfigManager:
             except OSError:
                 pass
 
-    def _sanitize_config_file(self) -> None:
-        """逐行清理损坏行：空键值行删除，无 = 行注释掉"""
-        try:
-            with open(self.config_file, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-        except OSError:
-            return
-
-        fixed = False
+    def _sanitize_config_file(self) -> str:
+        """在内存中修复损坏行，再次解析成功之前不改写配置文件。"""
+        with open(self.config_file, encoding="utf-8-sig") as f:
+            lines = f.readlines()
         new_lines = []
         for line in lines:
             stripped = line.strip()
@@ -226,26 +223,13 @@ class ConfigManager:
                 continue
             if '=' not in stripped:
                 new_lines.append(f'# [已修复] {line}')
-                fixed = True
                 continue
-            key, sep, val = stripped.partition('=')
+            key = stripped.partition('=')[0]
             if not key.strip():
-                fixed = True
                 continue
             new_lines.append(line)
 
-        if fixed:
-            tmp_path = self.config_file + '.tmp'
-            try:
-                with open(tmp_path, 'w', encoding='utf-8') as f:
-                    f.writelines(new_lines)
-                os.replace(tmp_path, self.config_file)
-            except OSError as e:
-                self._log('error', f"修复配置文件失败: {e}")
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        return ''.join(new_lines)
 
     def _recover_orphan_keys(self) -> bool:
         """将误归属的模板键还原到正确的节，返回是否做了修改
@@ -298,26 +282,22 @@ class ConfigManager:
             self._log('info', "配置文件不存在，将生成默认配置文件")
             self._generate_default_config()
 
-        for pass_num in range(3):
+        repaired = False
+        try:
+            with open(self.config_file, encoding="utf-8-sig") as f:
+                self.config.read_file(f)
+        except configparser.Error as error:
+            self._log('warning', f"配置解析失败，尝试修复: {error}")
+            self.config.clear()
             try:
-                with open(self.config_file, 'r', encoding='utf-8') as f:
-                    self.config.read_file(f)
-                break
+                self.config.read_string(self._sanitize_config_file())
             except configparser.Error as e:
-                if pass_num == 0:
-                    self._log('warning', f"配置文件解析错误，正在尝试修复: {e}")
-                    self._sanitize_config_file()
-                elif pass_num == 1:
-                    self._log('critical', "修复失败，将重新生成配置文件")
-                    self._generate_default_config()
-                else:
-                    self._log('critical', f"配置文件无法修复: {e}")
-                    self._log('critical', f"配置文件 {self.config_file} 已损坏且无法自动修复。")
-                    self._log('critical', "请检查文件内容或删除后重新运行软件以生成默认配置。")
-                    raise SystemExit(1)
+                self._log('critical', f"配置文件无法修复，保留原文件: {e}")
+                sys.exit(1)
+            repaired = True
 
         migrated = apply_migrations(self.config, self._logger)
-        dirty = migrated
+        dirty = migrated or repaired
 
         for section in self.DEFAULT_SECTIONS:
             if not self.config.has_section(section):
@@ -403,7 +383,8 @@ class ConfigManager:
         try:
             return int(value)
         except (ValueError, TypeError):
-            return fallback
+            self._log("error", f"配置项 {option} 需要整数")
+            sys.exit(1)
 
     def _get_bool(self, section: str, option: str, fallback: bool = False) -> bool:
         """获取布尔配置值
@@ -433,12 +414,26 @@ class ConfigManager:
             self._log('error', "配置错误: archive_folder 未配置")
             return False
 
-        if self.compression_algorithm not in ('zstd', 'bzip2', 'lzma'):
+        target = Path(self.target_folder).resolve()
+        archive = Path(self.archive_folder).resolve()
+        if archive == target or archive.is_relative_to((target / "error").resolve()):
+            self._log('error', "归档目录不能与目标目录相同，也不能位于待清理的 error 目录中")
+            return False
+        if archive.exists() and not archive.is_dir():
+            self._log('error', "归档目录不能是文件")
+            return False
+        if not self.archive_name_format or re.search(r'[\\/:*?"<>|]', self.archive_name_format):
+            self._log('error', "归档文件名不能为空或包含路径及非法字符")
+            return False
+        if self.save_logs and self.max_log_files < 1:
+            self._log('error', "日志保留数量必须大于零")
+            return False
+
+        if self.compression_algorithm not in LEVEL_RANGES:
             self._log('error', f"配置错误: 不支持的压缩算法 {self.compression_algorithm}")
             return False
 
-        level_ranges = {'zstd': (1, 22), 'bzip2': (1, 9), 'lzma': (0, 19)}
-        lo, hi = level_ranges.get(self.compression_algorithm, (1, 9))
+        lo, hi = LEVEL_RANGES[self.compression_algorithm]
         if not lo <= self.compression_level <= hi:
             self._log('error', f"配置错误: {self.compression_algorithm} 压缩等级需在 {lo}-{hi} 之间，当前为 {self.compression_level}")
             return False
