@@ -328,6 +328,11 @@ class SelfUpdater:
             return False
 
         try:
+            existing_state = UpdateState.load()
+            if existing_state and existing_state["state"] in UpdateState.PENDING_STATES:
+                self.logger.warning("上次更新尚未恢复，保留备份并跳过本次更新")
+                return False
+
             release_info = self._fetch_latest_release()
             if not release_info:
                 return False
@@ -355,8 +360,7 @@ class SelfUpdater:
             else:
                 self.logger.info(f"强制更新模式，目标版本: {latest_version}")
 
-            existing_state = UpdateState.load()
-            if existing_state and existing_state.get("State", "state", fallback="") == "failed_disabled":
+            if existing_state and existing_state["state"] == "failed_disabled":
                 failed_ver = existing_state["new_version"]
                 if failed_ver == latest_version:
                     self.logger.info(f"版本 {latest_version} 存在更新失败记录，跳过更新")
@@ -974,29 +978,27 @@ class SelfUpdater:
         backup_file = Path(state["backup_file"])
         target = Path(state["target"])
 
-        if not backup_file.exists():
+        # 只有进入 replacing 后才会替换目标，之前中断无需用旧备份覆盖当前程序。
+        if state["state"] in ("downloaded_verified", "helper_started") and target.is_file():
+            return state.transition("rollback_done")
+        if not backup_file.is_file():
             logger.critical(f"备份文件不存在: {backup_file}")
             return False
 
         try:
-            if backup_file.stat().st_dev == target.parent.stat().st_dev:
-                backup_file.replace(target)
-            else:
-                # 跨卷时先在目标目录生成可原子替换的副本。
-                with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
-                    staged = Path(temp.name)
-                try:
-                    shutil.copy2(backup_file, staged)
-                    staged.replace(target)
-                finally:
-                    staged.unlink(missing_ok=True)
+            # 即使备份与目标同卷，也要保留原备份直到回滚状态写入成功。
+            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+                staged = Path(temp.name)
+            try:
+                shutil.copy2(backup_file, staged)
+                staged.replace(target)
+            finally:
+                staged.unlink(missing_ok=True)
             logger.info(f"已回滚: {target}")
-            if state.transition("rollback_done"):
-                return True
-            # 文件已恢复旧版，回滚实质完成；仅 rollback_done 状态持久化失败。
-            # 返回 True 允许后续继续清理，避免将文件回滚成功误判为失败，
-            # 导致更新现场无限期残留。
-            logger.critical("文件已回滚，但 rollback_done 状态持久化失败，允许继续清理")
+            if not state.transition("rollback_done"):
+                logger.critical("回滚状态写入失败，已保留备份")
+                return False
+            backup_file.unlink(missing_ok=True)
             return True
         except OSError as e:
             logger.critical(f"回滚失败: {e}")

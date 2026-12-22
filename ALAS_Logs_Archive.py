@@ -162,8 +162,7 @@ def _handle_update_state(logger: logging.Logger) -> bool:
     if current_state == "failed_disabled":
         failed_ver = state["new_version"]
         logger.warning(f"版本 {failed_ver} 此前更新失败，已禁用自动更新。")
-    elif current_state in ("downloaded_verified", "helper_started", "replacing",
-                            "pending_new_verify", "rollback"):
+    elif current_state in UpdateState.PENDING_STATES:
         logger.warning(f"检测到未完成的更新（状态: {current_state}），尝试回滚...")
         if not SelfUpdater.rollback(logger):
             logger.critical("回滚失败，保留更新现场并跳过本次清理")

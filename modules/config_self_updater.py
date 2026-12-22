@@ -16,17 +16,10 @@ class UpdateState:
 
     STATE_FILE_NAME = "update_state.ini"
 
-    VALID_STATES = frozenset({
-        "idle",
-        "downloaded_verified",
-        "helper_started",
-        "replacing",
-        "pending_new_verify",
-        "verified",
-        "rollback",
-        "rollback_done",
-        "failed_disabled",
+    PENDING_STATES = frozenset({
+        "downloaded_verified", "helper_started", "replacing", "pending_new_verify", "rollback",
     })
+    VALID_STATES = PENDING_STATES | {"idle", "verified", "rollback_done", "failed_disabled"}
 
     _DEFAULTS = {
         "State": {

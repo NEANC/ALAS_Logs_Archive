@@ -923,8 +923,8 @@ def test_rollback_uses_backup_file_in_runtime_dir(monkeypatch, tmp_path):
     assert not backup.exists()
 
 
-def test_rollback_returns_true_when_rollback_done_persist_fails(monkeypatch, tmp_path):
-    """文件回滚成功但 rollback_done 状态持久化失败时，应返回 True 允许继续清理。"""
+def test_rollback_keeps_backup_when_rollback_done_persist_fails(monkeypatch, tmp_path):
+    """文件已恢复但状态尚未写入时，不能移除备份或允许启动清理。"""
     from modules.config_self_updater import UpdateState
     from modules.self_updater import SelfUpdater
 
@@ -948,9 +948,9 @@ def test_rollback_returns_true_when_rollback_done_persist_fails(monkeypatch, tmp
     monkeypatch.setattr('modules.self_updater.UpdateState.transition',
                         mock.Mock(return_value=False))
 
-    assert SelfUpdater.rollback(logging.getLogger('test_rollback_persist_fail')) is True
+    assert SelfUpdater.rollback(logging.getLogger('test_rollback_persist_fail')) is False
     assert target.read_bytes() == b'old'
-    assert not backup.exists()
+    assert backup.read_bytes() == b'old'
 
 
 # ── 完整清理协调与失败保留测试 ──
@@ -1174,3 +1174,70 @@ def test_generated_update_checks_state_before_replacement(tmp_path, monkeypatch,
         assert result.returncode == 0, result.stderr
         assert target.read_bytes() == b"next"
         assert paths["backup_file"].read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_pending_state_blocks_next_update(tmp_path, monkeypatch, force):
+    """上一次替换未恢复时，自动与强制更新均不能覆盖原有状态。"""
+    from modules.config_self_updater import UpdateState
+    from modules.self_updater import SelfUpdater
+
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "program.exe")])
+    assert UpdateState().transition("pending_new_verify")
+    updater = SelfUpdater("owner/demo", "demo", "demo", "v1.0.0", "", str(tmp_path),
+                          logging.getLogger("test"), is_bundled=True)
+    monkeypatch.setattr(updater, "_check_system_requirements", lambda: True)
+    fetch = mock.Mock(return_value=None)
+    monkeypatch.setattr(updater, "_fetch_latest_release", fetch)
+    assert not updater.check_self_update(force=force)
+    fetch.assert_not_called()
+    assert UpdateState.load()["state"] == "pending_new_verify"
+
+
+@pytest.mark.parametrize("stage", ["downloaded_verified", "helper_started"])
+def test_interrupted_before_replacement_keeps_original(tmp_path, monkeypatch, stage):
+    """在生成备份前中断，保留仍完好的原程序并结束本次更新。"""
+    from modules.config_self_updater import UpdateState
+    from modules.self_updater import SelfUpdater
+
+    target = tmp_path / "program.exe"
+    target.write_bytes(b"original")
+    monkeypatch.setattr(sys, "argv", [str(target)])
+    state = UpdateState()
+    state["target"], state["backup_file"] = str(target), str(tmp_path / "backup.exe")
+    assert state.transition(stage)
+    assert SelfUpdater.rollback()
+    assert target.read_bytes() == b"original"
+    assert UpdateState.load()["state"] == "rollback_done"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+def test_powershell_rollback_preserves_backup_on_state_error(tmp_path, monkeypatch):
+    """模拟恢复后无法提交状态，不允许丢掉最后的备份或继续重试。"""
+    from modules.config_self_updater import UpdateState
+    from modules.ps1_fragments import (
+        generate_common_base_functions_ps1, generate_common_state_functions_ps1,
+        generate_helper_lifecycle_functions_ps1, generate_move_with_retry_ps1,
+    )
+
+    target, backup = tmp_path / "a.exe", tmp_path / "b.exe"
+    target.write_bytes(b"bad")
+    backup.write_bytes(b"good")
+    monkeypatch.setattr(sys, "argv", [str(target)])
+    state = UpdateState()
+    state["target"], state["backup_file"] = str(target), str(backup)
+    assert state.transition("pending_new_verify")
+    script = (generate_common_base_functions_ps1() + generate_common_state_functions_ps1()
+              + generate_move_with_retry_ps1() + generate_helper_lifecycle_functions_ps1() + r"""
+$stateFile = Join-Path $PWD 'update_state.ini'
+$logFile = Join-Path $PWD 'update.log'
+function Set-UpdateStatus($state) {
+    if ($state -eq 'rollback_done') { throw 'cannot persist' }
+}
+function Start-NormalAppVisible { exit 4 }
+Restore-Backup 'verify failed'
+""")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            cwd=tmp_path, timeout=30, capture_output=True)
+    assert result.returncode == 3, result.stderr
+    assert target.read_bytes() == backup.read_bytes() == b"good"

@@ -259,13 +259,16 @@ def generate_helper_lifecycle_functions_ps1() -> str:
                     exit 2
                 }
 
-                Move-WithRetry $backup $target 60
+                Move-WithRetry $backup $target 60 $true
                 Set-UpdateStatus "rollback_done" "rollback_done" "已恢复旧版本：$reason" 100 "ERROR"
 
                 $retry = Get-RetryOrDefault "retry_count" 0
                 $max   = Get-RetryOrDefault "max_retry" 3
                 $retry++
-                Write-IniValue "Retry" "retry_count" "$retry"
+                if (-not (Write-IniValue "Retry" "retry_count" "$retry")) {
+                    throw "Cannot persist retry count"
+                }
+                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
 
                 if ($retry -lt $max) {
                     Start-NormalAppVisible $target @('--retry-update')
