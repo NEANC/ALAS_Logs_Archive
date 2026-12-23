@@ -1241,3 +1241,78 @@ Restore-Backup 'verify failed'
                             cwd=tmp_path, timeout=30, capture_output=True)
     assert result.returncode == 3, result.stderr
     assert target.read_bytes() == backup.read_bytes() == b"good"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+@pytest.mark.parametrize("new_file_ready", [False, True])
+def test_helper_restores_only_current_backup(tmp_path, monkeypatch, new_file_ready):
+    """替换前失败不能恢复旧备份，替换后自检失败必须恢复本次备份。"""
+    from modules.config_self_updater import UpdateState
+    from modules.self_updater import SelfUpdater
+    from modules.self_utils import calculate_sha256
+
+    target = tmp_path / "app.exe"
+    target.write_bytes(b"current")
+    monkeypatch.setattr(sys, "argv", [str(target)])
+    updater = SelfUpdater("owner/demo", "demo", "demo", "v1.0.0", "", str(tmp_path / "cache"),
+                          logging.getLogger("test"))
+    paths = updater._build_update_runtime_paths(target, "v2.0.0")
+    paths["runtime_dir"].mkdir()
+    paths["backup_file"].write_bytes(b"stale")
+    state = UpdateState()
+    state["target"] = str(target)
+    for key in ("new_file", "backup_file"):
+        state[key] = str(paths[key])
+    if new_file_ready:
+        paths["new_file"].write_bytes(b"next")
+        state["new_sha256"] = calculate_sha256(paths["new_file"])
+    assert state.transition("helper_started")
+    updater._generate_update_ps1(paths)
+    updater._generate_helper_ps1(paths)
+    # 实际运行两个脚本，仅模拟应用的自检失败及后续交互式启动。
+    helper = paths["helper_ps1"]
+    script = helper.read_text(encoding="utf-8-sig")
+    script = script.replace("Start-ProcWait $target $verifyArgs 60 $true", "3")
+    script = script.replace("Start-AppVisibleWithReset $filePath $argList", "return")
+    helper.write_text(script, encoding="utf-8-sig", newline="\r\n")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                             "Bypass", "-File", str(helper), "-ParentPid", "0"],
+                            cwd=tmp_path, timeout=30, capture_output=True)
+    assert result.returncode != 0
+    assert target.read_bytes() == b"current"
+    if new_file_ready:
+        assert UpdateState.load()["state"] == "rollback_done"
+        assert not paths["new_file"].exists()
+    else:
+        assert paths["backup_file"].read_bytes() == b"stale"
+        assert UpdateState.load()["state"] == "failed_disabled"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+def test_rollback_failure_stays_pending(tmp_path, monkeypatch):
+    """备份暂不可恢复时，下次启动仍须重试回滚。"""
+    from modules.config_self_updater import UpdateState
+    from modules.ps1_fragments import (
+        generate_common_base_functions_ps1, generate_common_state_functions_ps1,
+        generate_helper_lifecycle_functions_ps1,
+    )
+
+    target, backup = tmp_path / "app.exe", tmp_path / "backup.exe"
+    target.write_bytes(b"new")
+    backup.write_bytes(b"original")
+    monkeypatch.setattr(sys, "argv", [str(target)])
+    state = UpdateState()
+    state["target"], state["backup_file"] = str(target), str(backup)
+    assert state.transition("pending_new_verify")
+    script = (generate_common_base_functions_ps1() + generate_common_state_functions_ps1()
+              + generate_helper_lifecycle_functions_ps1() + r"""
+$stateFile = Join-Path $PWD 'update_state.ini'
+$logFile = Join-Path $PWD 'update.log'
+function Move-WithRetry { throw 'target is busy' }
+Restore-Backup 'verify failed'
+""")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            cwd=tmp_path, timeout=30, capture_output=True)
+    assert result.returncode == 3, result.stderr
+    assert UpdateState.load()["state"] == "rollback"
+    assert backup.read_bytes() == b"original"

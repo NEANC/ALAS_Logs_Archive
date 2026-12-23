@@ -614,7 +614,7 @@ class SelfUpdater:
                     }
                 }
 
-                Set-UpdateStatus "replacing" "run_update_script" "开始执行文件替换脚本" 30 "INFO"
+                Set-UpdateStatus "helper_started" "run_update_script" "开始执行文件替换脚本" 30 "INFO"
                 $updateCode = Start-ProcWait "powershell.exe" @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $updatePs1) 120
                 if ($updateCode -ne 0) {
                     Restore-Backup "update.ps1 failed: exit $updateCode"
@@ -694,7 +694,7 @@ class SelfUpdater:
         ps1_content += textwrap.dedent(r"""
 
             try {
-                Set-UpdateStatus "replacing" "read_state" "读取更新状态文件" 35 "INFO"
+                Set-UpdateStatus "helper_started" "read_state" "读取更新状态文件" 35 "INFO"
 
                 $target    = Read-IniValue "Files" "target"
                 $newFile   = Read-IniValue "Files" "new_file"
@@ -708,31 +708,33 @@ class SelfUpdater:
                     throw "invalid file paths: target/new_file/backup_file must be different"
                 }
 
-                Set-UpdateStatus "replacing" "check_new_file" "检查新版本文件是否存在: $newFile" 40 "INFO"
+                Set-UpdateStatus "helper_started" "check_new_file" "检查新版本文件是否存在: $newFile" 40 "INFO"
                 if (!(Test-Path -LiteralPath $newFile)) {
                     throw "new file not found: $newFile"
                 }
 
                 if ($newSha256) {
-                    Set-UpdateStatus "replacing" "verify_new_file_hash" "校验新版本文件 SHA256" 45 "INFO"
+                    Set-UpdateStatus "helper_started" "verify_new_file_hash" "校验新版本文件 SHA256" 45 "INFO"
                     $actual = Get-SHA256 $newFile
                     if ($actual -ne $newSha256.ToLowerInvariant()) {
                         throw "new file SHA256 mismatch: expected $newSha256, got $actual"
                     }
                 }
 
-                if (Test-Path -LiteralPath $target) {
-                    Set-UpdateStatus "replacing" "move_target_to_backup" "备份当前程序: $target -> $backup" 55 "INFO"
-                    Move-WithRetry $target $backup 60 $true
+                if (!(Test-Path -LiteralPath $target -PathType Leaf)) {
+                    throw "target not found: $target"
                 }
+                Set-UpdateStatus "helper_started" "move_target_to_backup" "备份当前程序: $target -> $backup" 55 "INFO"
+                Move-WithRetry $target $backup 60 $true
 
+                # 只有本次备份成功后，才允许回滚使用该路径。
                 Set-UpdateStatus "replacing" "move_new_to_target" "替换为新版本: $newFile -> $target" 60 "INFO"
                 Move-WithRetry $newFile $target 60
 
                 Set-UpdateStatus "replacing" "replace_done" "文件替换完成" 65 "INFO"
                 exit 0
             } catch {
-                Set-UpdateStatus "failed_disabled" "replace_failed" "文件替换失败: $($_.Exception.Message)" 100 "ERROR"
+                Set-UpdateStatus "" "replace_failed" "文件替换失败: $($_.Exception.Message)" 100 "ERROR"
                 Write-Error $_.Exception.Message
                 exit 1
             }

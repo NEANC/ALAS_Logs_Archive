@@ -243,6 +243,13 @@ def generate_helper_lifecycle_functions_ps1() -> str:
         }
 
         function Restore-Backup($reason) {
+            $stage = Read-IniValue "State" "state"
+            if ($stage -notin @("replacing", "pending_new_verify", "rollback")) {
+                if ($stage -eq "helper_started") {
+                    Set-UpdateStatus "failed_disabled" "prepare_failed" "替换前更新失败：$reason" 100 "ERROR"
+                }
+                exit 2
+            }
             Set-UpdateStatus "rollback" "rollback_start" "准备回滚：$reason" 80 "ERROR"
             try {
                 $target = Read-IniValue "Files" "target"
@@ -278,7 +285,7 @@ def generate_helper_lifecycle_functions_ps1() -> str:
                 }
                 exit 1
             } catch {
-                Set-UpdateStatus "failed_disabled" "rollback_failed" "回滚失败: $($_.Exception.Message)" 100 "ERROR"
+                Set-UpdateStatus "" "rollback_failed" "回滚失败: $($_.Exception.Message)" 100 "ERROR"
                 exit 3
             }
         }
