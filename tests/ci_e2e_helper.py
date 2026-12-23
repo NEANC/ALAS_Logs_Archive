@@ -3,7 +3,7 @@
 """CI E2E test helper script.
 
 Generates test log files, invokes ALAS_Logs_Archive for
-archive / decompress / verify flows. Used by e2e-test.yml.
+archive / decompress / verify flows. Used by the source and executable E2E workflows.
 """
 
 import argparse
@@ -61,8 +61,8 @@ def generate_test_data(target_dir: str) -> dict:
     """Generate test log files under target_dir.
 
     Each date gets a random count [FILES_PER_DATE_MIN, FILES_PER_DATE_MAX]
-    of .log files (1 large 300MB-1GB + rest 1MB-256MB),
-    a matching number of _gui.txt files, plus notes.txt.
+    of .log files (one large file and the rest small),
+    one dated GUI file and notes.txt.
     Also creates an 'error' folder.
 
     Returns: {filename: {"sha256": ..., "size": ...}, ...}
@@ -125,15 +125,20 @@ def run_archive(args: list, cwd: str = None, timeout: int = 1800) -> subprocess.
     sys.stdout.buffer.flush()
     if result.returncode != 0:
         log(f"FAILED with exit code {result.returncode}")
+        sys.exit(result.returncode)
     return result
 
 
 def verify_decompression(output_dir: str, expected_manifest: dict) -> bool:
     """Verify decompressed files match original manifest (gui files excluded — not archived)."""
+    expected = expected_manifest.keys() - {f"{date}_gui.txt" for date in DATES}
+    unexpected = set(os.listdir(output_dir)) - expected
+    if unexpected:
+        log(f"UNEXPECTED: {sorted(unexpected)}")
+        return False
     ok = True
-    for fname, info in expected_manifest.items():
-        if "_gui" in fname:
-            continue  # gui files are deleted by the tool, never archived
+    for fname in sorted(expected):
+        info = expected_manifest[fname]
         out_path = os.path.join(output_dir, fname)
         if not os.path.isfile(out_path):
             log(f"MISSING: {fname}")
@@ -144,7 +149,7 @@ def verify_decompression(output_dir: str, expected_manifest: dict) -> bool:
             log(f"HASH MISMATCH: {fname}  expected={info['sha256'][:16]} actual={actual_sha[:16]}")
             ok = False
     if ok:
-        log(f"Verification passed: {len(expected_manifest)} files OK")
+        log(f"Verification passed: {len(expected)} files OK")
     return ok
 
 
@@ -192,6 +197,9 @@ save_logs = false
 log_folder = logs
 max_log_files = 15
 log_level = INFO
+
+[SelfUpdate]
+enabled = false
 """
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -203,6 +211,7 @@ def _make_zip_slip_zip(path: str) -> None:
     info = zipfile.ZipInfo("../escaped.txt")
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as zf:
         zf.writestr(info, b"ESCAPED CONTENT\n")
+        zf.writestr("keep.log", b"normal log")
 
 
 def main():
@@ -213,21 +222,25 @@ def main():
     parser.add_argument("--archive", required=True, help="archive output directory")
     args = parser.parse_args()
 
-    target_dir = args.target
-    archive_dir = args.archive
+    target_dir = os.path.abspath(args.target)
+    archive_dir = os.path.abspath(args.archive)
     decompress_dir = os.path.join(archive_dir, "ci_decompressed")
 
     if args.mode == "exe":
         if not args.exe or not os.path.isfile(args.exe):
             log(f"FATAL: exe not found: {args.exe}")
             sys.exit(1)
-        cmd_base = [args.exe]
+        cmd_base = [os.path.abspath(args.exe)]
     else:
-        cmd_base = [sys.executable, "ALAS_Logs_Archive.py"]
+        cmd_base = [sys.executable, str(Path(__file__).resolve().parents[1] / "ALAS_Logs_Archive.py")]
 
-    # Clean up old directories
-    for d in [target_dir, archive_dir, decompress_dir]:
-        shutil.rmtree(d, ignore_errors=True)
+    for directory in (target_dir, archive_dir):
+        if os.path.exists(directory) and os.listdir(directory):
+            sys.exit(f"Test directory must be empty: {directory}")
+    if Path(target_dir).resolve() == Path(archive_dir).resolve():
+        sys.exit("Test directories must differ")
+    if Path(cmd_base[-1]).with_name("config.ini").exists():
+        sys.exit("Use a clean copy without an existing config.ini")
 
     # Phase 1: Scroll mode (zstd)
     log("=" * 50)
@@ -235,7 +248,7 @@ def main():
     log("=" * 50)
 
     manifest = generate_test_data(target_dir)
-    result = run_archive(cmd_base + [
+    run_archive(cmd_base + [
         "-t", target_dir,
         "-a", archive_dir,
         "-n", ARCHIVE_NAME,
@@ -246,9 +259,6 @@ def main():
         "-L", "false",
         "-C", "DEBUG",
     ])
-    if result.returncode != 0:
-        log("Phase 1 FAILED: archive tool exited non-zero")
-        sys.exit(1)
 
     scroll_zips = sorted(Path(archive_dir).glob(f"*{ARCHIVE_NAME}*.zip"))
     if not scroll_zips:
@@ -256,14 +266,14 @@ def main():
         sys.exit(1)
     log(f"Scroll archives: {[z.name for z in scroll_zips]}")
 
-    # Verify old source files were deleted (except today and tomorrow)
-    remaining = list(Path(target_dir).glob("*.log")) + list(Path(target_dir).glob("*.txt"))
-    today = datetime.now().strftime("%Y-%m-%d")
-    tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
-    unexpected = [f.name for f in remaining if today not in f.name and tomorrow not in f.name]
-    if unexpected:
-        log(f"FAIL: scroll mode did not delete old files: {unexpected}")
-        sys.exit(1)
+    # Verify old source files were deleted and today was retained.
+    today = DATES[2] + "_"
+    retained = {name for name in manifest if name.startswith(today)}
+    if set(os.listdir(target_dir)) != retained:
+        sys.exit("Unexpected remaining files after scroll archive")
+    for name in retained:
+        if sha256_file(os.path.join(target_dir, name)) != manifest[name]["sha256"]:
+            sys.exit(f"Today's file changed: {name}")
     log("Scroll mode archive verification passed")
 
     # Decompress scroll archives
@@ -273,7 +283,7 @@ def main():
         run_archive(cmd_base + ["-d", str(z), "-o", scroll_out, "-L", "false", "-C", "DEBUG"])
 
     expected_non_today = {k: v for k, v in manifest.items()
-                          if not k.startswith(today) and not k.startswith(tomorrow)}
+                          if not k.startswith(today)}
     if not verify_decompression(scroll_out, expected_non_today):
         sys.exit(1)
     log("Phase 1: Scroll decompress verification passed")
@@ -368,6 +378,8 @@ def main():
     ])
     log("Incremental batch 3 (bzip2) done")
 
+    if os.listdir(target_dir):
+        sys.exit("Unexpected files after incremental archive")
     inc_out = decompress_dir + "_inc"
     os.makedirs(inc_out, exist_ok=True)
     run_archive(cmd_base + ["-d", inc_archive, "-o", inc_out, "-L", "false", "-C", "DEBUG"])
@@ -401,7 +413,7 @@ def main():
     os.makedirs(cfg_arcdir, exist_ok=True)
 
     # Write a config.ini that points to the test directories
-    config_ini = "config.ini"
+    config_ini = os.path.join(archive_dir, "config.ini")
     _write_config_ini(config_ini, cfg_target, cfg_arcdir)
     log(f"Written {config_ini} -> target={cfg_target} archive={cfg_arcdir}")
 
@@ -414,13 +426,10 @@ def main():
         "-w", "4",
         "-L", "false",
         "-C", "DEBUG",
-    ])
-    try:
-        os.unlink(config_ini)
-    except OSError:
-        pass
-    log(f"Removed {config_ini}")
+    ], cwd=archive_dir)
 
+    if os.listdir(cfg_target):
+        sys.exit("Unexpected files after config archive")
     cfg_zips = sorted(Path(cfg_arcdir).glob("*.zip"))
     if not cfg_zips:
         log("FAIL: config-file-driven scroll mode did not create archive")
@@ -468,6 +477,8 @@ def main():
         "-m", "scroll", "-c", "lzma",
         "-l", "9", "-w", "4", "-L", "false", "-C", "DEBUG",
     ])
+    if os.listdir(target_dir):
+        sys.exit("Unexpected files after LZMA archive")
     lzma_zips = sorted(Path(lzma_arcdir).glob("*.zip"))
     if not lzma_zips:
         log("FAIL: LZMA level 9 did not create archive")
@@ -491,10 +502,8 @@ def main():
     slip_out = decompress_dir + "_slip"
     os.makedirs(slip_out, exist_ok=True)
     result = run_archive(cmd_base + ["-d", zip_slip_zip, "-o", slip_out, "-L", "false", "-C", "DEBUG"])
-    # Path traversal file is skipped (not fatal) → exit code 0
-    if result.returncode != 0:
-        log(f"FAIL (A): path traversal caused unexpected exit code {result.returncode}")
-        sys.exit(1)
+    if (Path(slip_out) / "keep.log").read_bytes() != b"normal log":
+        sys.exit("Normal entry not recovered")
     # Verify the traversal file was NOT extracted to output dir
     if os.path.exists(os.path.join(slip_out, "escaped.txt")):
         log("FAIL (A): path traversal file was extracted into output dir")

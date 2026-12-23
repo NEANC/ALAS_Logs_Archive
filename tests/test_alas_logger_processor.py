@@ -86,3 +86,12 @@ class TestDeleteErrorFolder:
         logger = logging.getLogger("test")
         logger.setLevel(logging.DEBUG)
         delete_error_folder("/nonexistent/path", logger)
+
+
+def test_gui_cleanup_matches_only_exact_filename(tmp_path):
+    """保留同前缀的备份和其他扩展名。"""
+    names = ["2000-01-01_gui.zip", "2000-01-01_gui.txt.bak", "2000-01-01_gui-keep.log"]
+    for name in names:
+        (tmp_path / name).touch()
+    delete_gui_files(str(tmp_path), "2025-01-01", logging.getLogger("test"))
+    assert sorted(f.name for f in tmp_path.iterdir()) == sorted(names)

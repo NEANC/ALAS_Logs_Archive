@@ -5,6 +5,7 @@
 
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -86,19 +87,16 @@ def test_ps1_fragments_generate_helper_only_function_groups():
     """Helper 独有 PS1 片段应按职责分组且不进入 Update 公共片段"""
     from modules.ps1_fragments import (
         generate_helper_argument_functions_ps1,
-        generate_helper_file_cleanup_functions_ps1,
         generate_helper_lifecycle_functions_ps1,
         generate_helper_retry_functions_ps1,
     )
 
     argument = generate_helper_argument_functions_ps1()
     retry = generate_helper_retry_functions_ps1()
-    cleanup = generate_helper_file_cleanup_functions_ps1()
     lifecycle = generate_helper_lifecycle_functions_ps1()
 
     assert 'function Quote-Arg' in argument
     assert 'function Get-RetryOrDefault' in retry
-    assert 'function Remove-WithRetry' in cleanup
     assert 'function Commit-Update' in lifecycle
     assert 'function Confirm-UpdateCommitted' in lifecycle
     assert 'function Restore-Backup' in lifecycle
@@ -274,6 +272,7 @@ def test_check_self_update_download_cache_falls_back_to_program_dir(monkeypatch,
     exe = tmp_path / 'program' / 'ALAS_Logs_Archive.exe'
     exe.parent.mkdir()
     exe.write_bytes(b'old')
+    monkeypatch.setattr(sys, 'argv', [str(exe)])
     downloaded = b'new version content'
     new_sha256 = hashlib.sha256(downloaded).hexdigest()
     captured = {}
@@ -924,8 +923,8 @@ def test_rollback_uses_backup_file_in_runtime_dir(monkeypatch, tmp_path):
     assert not backup.exists()
 
 
-def test_rollback_returns_true_when_rollback_done_persist_fails(monkeypatch, tmp_path):
-    """文件回滚成功但 rollback_done 状态持久化失败时，应返回 True 允许继续清理。"""
+def test_rollback_keeps_backup_when_rollback_done_persist_fails(monkeypatch, tmp_path):
+    """文件已恢复但状态尚未写入时，不能移除备份或允许启动清理。"""
     from modules.config_self_updater import UpdateState
     from modules.self_updater import SelfUpdater
 
@@ -949,9 +948,9 @@ def test_rollback_returns_true_when_rollback_done_persist_fails(monkeypatch, tmp
     monkeypatch.setattr('modules.self_updater.UpdateState.transition',
                         mock.Mock(return_value=False))
 
-    assert SelfUpdater.rollback(logging.getLogger('test_rollback_persist_fail')) is True
+    assert SelfUpdater.rollback(logging.getLogger('test_rollback_persist_fail')) is False
     assert target.read_bytes() == b'old'
-    assert not backup.exists()
+    assert backup.read_bytes() == b'old'
 
 
 # ── 完整清理协调与失败保留测试 ──
@@ -1043,3 +1042,277 @@ def test_cleanup_update_residue_keeps_state_when_file_delete_fails(
     assert UpdateState.load()["helper_ps1"] == str(helper)
     assert str(runtime_dir) in result.failed_paths
     assert result.state_deleted is False
+
+
+def test_rollback_keeps_target_if_restore_fails(tmp_path, monkeypatch):
+    """替换失败时原目标和备份都应存在。"""
+    from modules.config_self_updater import UpdateState
+    from modules.self_updater import SelfUpdater
+
+    target, backup = tmp_path / 'program.exe', tmp_path / 'backup.exe'
+    target.write_bytes(b'new')
+    backup.write_bytes(b'old')
+    monkeypatch.setattr(sys, 'argv', [str(target)])
+    state = UpdateState()
+    state['target'], state['backup_file'] = str(target), str(backup)
+    assert state.transition('pending_new_verify')
+
+    def locked(src, dst):
+        """模拟 Windows 文件锁阻止最后一步更名。"""
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(os, 'rename', locked)
+    monkeypatch.setattr(os, 'replace', locked)
+    assert not SelfUpdater.rollback()
+    assert target.read_bytes() == b'new'
+    assert backup.read_bytes() == b'old'
+    assert UpdateState.load()['state'] == 'pending_new_verify'
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+@pytest.mark.parametrize("locked", [True, False])
+def test_powershell_commit_preserves_backup_until_cleanup(tmp_path, monkeypatch, locked):
+    """在真实状态文件上验证提交与清理边界，锁定时不能删除备份。"""
+    from modules.config_self_updater import UpdateState
+    from modules.ps1_fragments import (
+        generate_common_base_functions_ps1, generate_common_state_functions_ps1,
+        generate_helper_lifecycle_functions_ps1,
+    )
+
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "app.exe")])
+    backup = tmp_path / "backup.exe"
+    backup.write_bytes(b"old")
+    state = UpdateState()
+    state["backup_file"] = str(backup)
+    assert state.transition("pending_new_verify")
+    script = (generate_common_base_functions_ps1() + generate_common_state_functions_ps1()
+              + generate_helper_lifecycle_functions_ps1() + r"""
+$stateFile = Join-Path $PWD 'update_state.ini'
+$logFile = Join-Path $PWD 'update.log'
+$lockFile = Join-Path $PWD 'update_started.lock'
+if ($env:TEST_LOCK -eq '1') {
+    $lock = [IO.File]::Open($stateFile, 'Open', 'Read', 'Read')
+}
+try {
+    if (Commit-Update) { exit 0 }
+    exit 1
+} finally {
+    if ($lock) { $lock.Dispose() }
+}
+""")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            cwd=tmp_path, env=dict(os.environ, TEST_LOCK=str(int(locked))),
+                            timeout=30, capture_output=True)
+    assert result.returncode == int(locked), result.stderr
+    assert UpdateState.load()["state"] == ("pending_new_verify" if locked else "verified")
+    assert backup.read_bytes() == b"old"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+def test_powershell_locked_backup_keeps_current_target(tmp_path):
+    """真实占用备份文件时，移动失败不能破坏原目标。"""
+    from modules.ps1_fragments import generate_move_with_retry_ps1
+
+    target, backup = tmp_path / "app.exe", tmp_path / "backup.exe"
+    target.write_bytes(b"current")
+    backup.write_bytes(b"previous")
+    script = generate_move_with_retry_ps1() + r"""
+$src = Join-Path $PWD 'backup.exe'
+$dst = Join-Path $PWD 'app.exe'
+$lock = [IO.File]::Open($src, 'Open', 'Read', 'None')
+try {
+    Move-WithRetry $src $dst 1
+    exit 1
+} catch {
+    exit 0
+} finally {
+    $lock.Dispose()
+}
+"""
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            cwd=tmp_path, timeout=30, capture_output=True)
+    assert result.returncode == 0
+    assert target.read_bytes() == b"current"
+    assert backup.read_bytes() == b"previous"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+@pytest.mark.parametrize("locked", [False, True])
+def test_generated_update_checks_state_before_replacement(tmp_path, monkeypatch, locked):
+    """在隔离目录实际执行生成的脚本，状态不可写时禁止替换。"""
+    from modules.config_self_updater import UpdateState
+    from modules.self_updater import SelfUpdater
+    from modules.self_utils import calculate_sha256
+
+    target = tmp_path / "主程序.exe"
+    target.write_bytes(b"original")
+    monkeypatch.setattr(sys, "argv", [str(target)])
+    updater = SelfUpdater("owner/demo", "demo", "demo", "v1.0.0", "", str(tmp_path / "cache"),
+                          logging.getLogger("test"))
+    paths = updater._build_update_runtime_paths(target, "v2.0.0")
+    paths["runtime_dir"].mkdir()
+    paths["new_file"].write_bytes(b"next")
+    state = UpdateState()
+    state["target"] = str(target)
+    for key in ("new_file", "backup_file"):
+        state[key] = str(paths[key])
+    state["new_sha256"] = calculate_sha256(paths["new_file"])
+    assert state.transition("helper_started")
+    updater._generate_update_ps1(paths)
+    script = paths["update_ps1"].read_bytes()
+    assert script.startswith(b"\xef\xbb\xbf") and b"\n" not in script.replace(b"\r\n", b"")
+    script = script.decode("utf-8-sig")
+    if locked:
+        script = "$lock = [IO.File]::Open((Join-Path $PWD 'update_state.ini'), 'Open', 'Read', 'Read')\n" + script
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            cwd=tmp_path, timeout=30, capture_output=True)
+    if locked:
+        assert result.returncode != 0
+        assert target.read_bytes() == b"original"
+        assert paths["new_file"].read_bytes() == b"next"
+    else:
+        assert result.returncode == 0, result.stderr
+        assert target.read_bytes() == b"next"
+        assert paths["backup_file"].read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_pending_state_blocks_next_update(tmp_path, monkeypatch, force):
+    """上一次替换未恢复时，自动与强制更新均不能覆盖原有状态。"""
+    from modules.config_self_updater import UpdateState
+    from modules.self_updater import SelfUpdater
+
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "program.exe")])
+    assert UpdateState().transition("pending_new_verify")
+    updater = SelfUpdater("owner/demo", "demo", "demo", "v1.0.0", "", str(tmp_path),
+                          logging.getLogger("test"), is_bundled=True)
+    monkeypatch.setattr(updater, "_check_system_requirements", lambda: True)
+    fetch = mock.Mock(return_value=None)
+    monkeypatch.setattr(updater, "_fetch_latest_release", fetch)
+    assert not updater.check_self_update(force=force)
+    fetch.assert_not_called()
+    assert UpdateState.load()["state"] == "pending_new_verify"
+
+
+@pytest.mark.parametrize("stage", ["downloaded_verified", "helper_started"])
+def test_interrupted_before_replacement_keeps_original(tmp_path, monkeypatch, stage):
+    """在生成备份前中断，保留仍完好的原程序并结束本次更新。"""
+    from modules.config_self_updater import UpdateState
+    from modules.self_updater import SelfUpdater
+
+    target = tmp_path / "program.exe"
+    target.write_bytes(b"original")
+    monkeypatch.setattr(sys, "argv", [str(target)])
+    state = UpdateState()
+    state["target"], state["backup_file"] = str(target), str(tmp_path / "backup.exe")
+    assert state.transition(stage)
+    assert SelfUpdater.rollback()
+    assert target.read_bytes() == b"original"
+    assert UpdateState.load()["state"] == "rollback_done"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+def test_powershell_rollback_preserves_backup_on_state_error(tmp_path, monkeypatch):
+    """模拟恢复后无法提交状态，不允许丢掉最后的备份或继续重试。"""
+    from modules.config_self_updater import UpdateState
+    from modules.ps1_fragments import (
+        generate_common_base_functions_ps1, generate_common_state_functions_ps1,
+        generate_helper_lifecycle_functions_ps1, generate_move_with_retry_ps1,
+    )
+
+    target, backup = tmp_path / "a.exe", tmp_path / "b.exe"
+    target.write_bytes(b"bad")
+    backup.write_bytes(b"good")
+    monkeypatch.setattr(sys, "argv", [str(target)])
+    state = UpdateState()
+    state["target"], state["backup_file"] = str(target), str(backup)
+    assert state.transition("pending_new_verify")
+    script = (generate_common_base_functions_ps1() + generate_common_state_functions_ps1()
+              + generate_move_with_retry_ps1() + generate_helper_lifecycle_functions_ps1() + r"""
+$stateFile = Join-Path $PWD 'update_state.ini'
+$logFile = Join-Path $PWD 'update.log'
+function Set-UpdateStatus($state) {
+    if ($state -eq 'rollback_done') { throw 'cannot persist' }
+}
+function Start-NormalAppVisible { exit 4 }
+Restore-Backup 'verify failed'
+""")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            cwd=tmp_path, timeout=30, capture_output=True)
+    assert result.returncode == 3, result.stderr
+    assert target.read_bytes() == backup.read_bytes() == b"good"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+@pytest.mark.parametrize("new_file_ready", [False, True])
+def test_helper_restores_only_current_backup(tmp_path, monkeypatch, new_file_ready):
+    """替换前失败不能恢复旧备份，替换后自检失败必须恢复本次备份。"""
+    from modules.config_self_updater import UpdateState
+    from modules.self_updater import SelfUpdater
+    from modules.self_utils import calculate_sha256
+
+    target = tmp_path / "app.exe"
+    target.write_bytes(b"current")
+    monkeypatch.setattr(sys, "argv", [str(target)])
+    updater = SelfUpdater("owner/demo", "demo", "demo", "v1.0.0", "", str(tmp_path / "cache"),
+                          logging.getLogger("test"))
+    paths = updater._build_update_runtime_paths(target, "v2.0.0")
+    paths["runtime_dir"].mkdir()
+    paths["backup_file"].write_bytes(b"stale")
+    state = UpdateState()
+    state["target"] = str(target)
+    for key in ("new_file", "backup_file"):
+        state[key] = str(paths[key])
+    if new_file_ready:
+        paths["new_file"].write_bytes(b"next")
+        state["new_sha256"] = calculate_sha256(paths["new_file"])
+    assert state.transition("helper_started")
+    updater._generate_update_ps1(paths)
+    updater._generate_helper_ps1(paths)
+    # 实际运行两个脚本，仅模拟应用的自检失败及后续交互式启动。
+    helper = paths["helper_ps1"]
+    script = helper.read_text(encoding="utf-8-sig")
+    script = script.replace("Start-ProcWait $target $verifyArgs 60 $true", "3")
+    script = script.replace("Start-AppVisibleWithReset $filePath $argList", "return")
+    helper.write_text(script, encoding="utf-8-sig", newline="\r\n")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                             "Bypass", "-File", str(helper), "-ParentPid", "0"],
+                            cwd=tmp_path, timeout=30, capture_output=True)
+    assert result.returncode != 0
+    assert target.read_bytes() == b"current"
+    if new_file_ready:
+        assert UpdateState.load()["state"] == "rollback_done"
+        assert not paths["new_file"].exists()
+    else:
+        assert paths["backup_file"].read_bytes() == b"stale"
+        assert UpdateState.load()["state"] == "failed_disabled"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1")
+def test_rollback_failure_stays_pending(tmp_path, monkeypatch):
+    """备份暂不可恢复时，下次启动仍须重试回滚。"""
+    from modules.config_self_updater import UpdateState
+    from modules.ps1_fragments import (
+        generate_common_base_functions_ps1, generate_common_state_functions_ps1,
+        generate_helper_lifecycle_functions_ps1,
+    )
+
+    target, backup = tmp_path / "app.exe", tmp_path / "backup.exe"
+    target.write_bytes(b"new")
+    backup.write_bytes(b"original")
+    monkeypatch.setattr(sys, "argv", [str(target)])
+    state = UpdateState()
+    state["target"], state["backup_file"] = str(target), str(backup)
+    assert state.transition("pending_new_verify")
+    script = (generate_common_base_functions_ps1() + generate_common_state_functions_ps1()
+              + generate_helper_lifecycle_functions_ps1() + r"""
+$stateFile = Join-Path $PWD 'update_state.ini'
+$logFile = Join-Path $PWD 'update.log'
+function Move-WithRetry { throw 'target is busy' }
+Restore-Backup 'verify failed'
+""")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            cwd=tmp_path, timeout=30, capture_output=True)
+    assert result.returncode == 3, result.stderr
+    assert UpdateState.load()["state"] == "rollback"
+    assert backup.read_bytes() == b"original"

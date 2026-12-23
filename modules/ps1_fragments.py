@@ -138,7 +138,7 @@ def generate_common_state_functions_ps1() -> str:
 
                 $tmp = "$stateFile.tmp"
                 [System.IO.File]::WriteAllLines($tmp, [string[]]$out.ToArray())
-                Move-Item -LiteralPath $tmp -Destination $stateFile -Force
+                [IO.File]::Replace($tmp, $stateFile, [System.Management.Automation.Language.NullString]::Value)
                 return $true
             } catch {
                 Write-Log "ERROR" "Write-IniValue failed: $($_.Exception.Message)"
@@ -148,7 +148,9 @@ def generate_common_state_functions_ps1() -> str:
 
         function Set-UpdateStatus($state, $step, $message, $progress, $level) {
             $message = Normalize-IniValue $message
-            if ($state) { Write-IniValue "State" "state" $state }
+            if ($state -and -not (Write-IniValue "State" "state" $state)) {
+                throw "Cannot persist update state: $state"
+            }
             if ($step) { Write-IniValue "State" "current_step" $step }
             if ($null -ne $progress) { Write-IniValue "State" "progress" "$progress" }
             if ($level) { Write-IniValue "State" "level" $level }
@@ -166,16 +168,28 @@ def generate_common_state_functions_ps1() -> str:
 def generate_move_with_retry_ps1() -> str:
     """生成 Move-WithRetry 函数。"""
     return textwrap.dedent(r'''
-        function Move-WithRetry($src, $dst, $timeoutSec) {
+        function Move-WithRetry($src, $dst, $timeoutSec, [bool]$keepSource = $false) {
+            # 先在目标卷准备完整的副本，避免跨盘移动或文件占用导致目标丢失。
             $deadline = (Get-Date).AddSeconds($timeoutSec)
+            $tmp = Join-Path (Split-Path -Parent $dst) ([IO.Path]::GetRandomFileName())
             $lastError = $null
             while ((Get-Date) -lt $deadline) {
                 try {
-                    Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+                    [IO.File]::Copy($src, $tmp, $true)
+                    if ([IO.File]::Exists($dst)) {
+                        [IO.File]::Replace($tmp, $dst, [System.Management.Automation.Language.NullString]::Value)
+                    } else {
+                        [IO.File]::Move($tmp, $dst)
+                    }
+                    if (-not $keepSource) {
+                        Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
+                    }
                     return
                 } catch {
                     $lastError = $_.Exception.Message
                     Start-Sleep -Milliseconds 1000
+                } finally {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
                 }
             }
             throw "Move failed after retry: $src -> $dst ; $lastError"
@@ -210,28 +224,6 @@ def generate_helper_retry_functions_ps1() -> str:
     ''')
 
 
-def generate_helper_file_cleanup_functions_ps1() -> str:
-    """生成 Helper.ps1 独有的删除重试函数。"""
-    return textwrap.dedent(r'''
-        function Remove-WithRetry($path, $timeoutSec) {
-            $deadline = (Get-Date).AddSeconds($timeoutSec)
-            $lastError = $null
-            while ((Get-Date) -lt $deadline) {
-                try {
-                    if (Test-Path -LiteralPath $path) {
-                        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
-                    }
-                    return
-                } catch {
-                    $lastError = $_.Exception.Message
-                    Start-Sleep -Milliseconds 1000
-                }
-            }
-            throw "Remove failed after retry: $path ; $lastError"
-        }
-    ''')
-
-
 def generate_helper_lifecycle_functions_ps1() -> str:
     """生成 Helper.ps1 独有的提交、回滚和进程启动函数。"""
     return textwrap.dedent(r'''
@@ -240,15 +232,10 @@ def generate_helper_lifecycle_functions_ps1() -> str:
             if (-not (Write-IniValue "State" "last_error" "")) { return $false }
             if (-not (Write-IniValue "State" "state" "verified")) { return $false }
 
-            $backup = Read-IniValue "Files" "backup_file"
-            if ($backup -and (Test-Path -LiteralPath $backup)) {
-                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-            }
-            if (Test-Path -LiteralPath $lockFile) {
-                Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
-            }
+            # 备份和锁由确认成功后的清理入口统一处理。
+            if (-not (Confirm-UpdateCommitted)) { return $false }
             Write-Log "INFO" "update committed"
-            return (Confirm-UpdateCommitted)
+            return $true
         }
 
         function Confirm-UpdateCommitted {
@@ -256,6 +243,13 @@ def generate_helper_lifecycle_functions_ps1() -> str:
         }
 
         function Restore-Backup($reason) {
+            $stage = Read-IniValue "State" "state"
+            if ($stage -notin @("replacing", "pending_new_verify", "rollback")) {
+                if ($stage -eq "helper_started") {
+                    Set-UpdateStatus "failed_disabled" "prepare_failed" "替换前更新失败：$reason" 100 "ERROR"
+                }
+                exit 2
+            }
             Set-UpdateStatus "rollback" "rollback_start" "准备回滚：$reason" 80 "ERROR"
             try {
                 $target = Read-IniValue "Files" "target"
@@ -272,16 +266,16 @@ def generate_helper_lifecycle_functions_ps1() -> str:
                     exit 2
                 }
 
-                if (Test-Path -LiteralPath $target) {
-                    Remove-WithRetry $target 30
-                }
-                Move-WithRetry $backup $target 60
+                Move-WithRetry $backup $target 60 $true
                 Set-UpdateStatus "rollback_done" "rollback_done" "已恢复旧版本：$reason" 100 "ERROR"
 
                 $retry = Get-RetryOrDefault "retry_count" 0
                 $max   = Get-RetryOrDefault "max_retry" 3
                 $retry++
-                Write-IniValue "Retry" "retry_count" "$retry"
+                if (-not (Write-IniValue "Retry" "retry_count" "$retry")) {
+                    throw "Cannot persist retry count"
+                }
+                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
 
                 if ($retry -lt $max) {
                     Start-NormalAppVisible $target @('--retry-update')
@@ -291,7 +285,7 @@ def generate_helper_lifecycle_functions_ps1() -> str:
                 }
                 exit 1
             } catch {
-                Set-UpdateStatus "failed_disabled" "rollback_failed" "回滚失败: $($_.Exception.Message)" 100 "ERROR"
+                Set-UpdateStatus "" "rollback_failed" "回滚失败: $($_.Exception.Message)" 100 "ERROR"
                 exit 3
             }
         }

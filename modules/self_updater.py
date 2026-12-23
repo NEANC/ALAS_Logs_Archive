@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import requests
@@ -35,7 +36,6 @@ from modules.ps1_fragments import (
     generate_common_base_functions_ps1,
     generate_common_state_functions_ps1,
     generate_helper_argument_functions_ps1,
-    generate_helper_file_cleanup_functions_ps1,
     generate_helper_lifecycle_functions_ps1,
     generate_helper_retry_functions_ps1,
     generate_move_with_retry_ps1,
@@ -328,6 +328,11 @@ class SelfUpdater:
             return False
 
         try:
+            existing_state = UpdateState.load()
+            if existing_state and existing_state["state"] in UpdateState.PENDING_STATES:
+                self.logger.warning("上次更新尚未恢复，保留备份并跳过本次更新")
+                return False
+
             release_info = self._fetch_latest_release()
             if not release_info:
                 return False
@@ -355,8 +360,7 @@ class SelfUpdater:
             else:
                 self.logger.info(f"强制更新模式，目标版本: {latest_version}")
 
-            existing_state = UpdateState.load()
-            if existing_state and existing_state.get("State", "state", fallback="") == "failed_disabled":
+            if existing_state and existing_state["state"] == "failed_disabled":
                 failed_ver = existing_state["new_version"]
                 if failed_ver == latest_version:
                     self.logger.info(f"版本 {latest_version} 存在更新失败记录，跳过更新")
@@ -595,7 +599,6 @@ class SelfUpdater:
         ps1_content += generate_sha256_function_ps1()
         ps1_content += generate_common_state_functions_ps1()
         ps1_content += generate_helper_retry_functions_ps1()
-        ps1_content += generate_helper_file_cleanup_functions_ps1()
         ps1_content += generate_move_with_retry_ps1()
         ps1_content += generate_helper_lifecycle_functions_ps1()
         ps1_content += textwrap.dedent(r'''
@@ -611,7 +614,7 @@ class SelfUpdater:
                     }
                 }
 
-                Set-UpdateStatus "replacing" "run_update_script" "开始执行文件替换脚本" 30 "INFO"
+                Set-UpdateStatus "helper_started" "run_update_script" "开始执行文件替换脚本" 30 "INFO"
                 $updateCode = Start-ProcWait "powershell.exe" @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $updatePs1) 120
                 if ($updateCode -ne 0) {
                     Restore-Backup "update.ps1 failed: exit $updateCode"
@@ -666,7 +669,7 @@ class SelfUpdater:
         ps1_content = ps1_content.replace('{LOG_FILE}', self._ps_quote(paths['log_file']))
         ps1_content = ps1_content.replace('{UPDATE_PS1}', self._ps_quote(paths['update_ps1']))
 
-        paths['helper_ps1'].write_text(ps1_content, encoding='utf-8-sig')
+        paths['helper_ps1'].write_text(ps1_content, encoding='utf-8-sig', newline='\r\n')
 
     def _generate_update_ps1(self, paths: dict[str, Path]) -> None:
         """
@@ -691,7 +694,7 @@ class SelfUpdater:
         ps1_content += textwrap.dedent(r"""
 
             try {
-                Set-UpdateStatus "replacing" "read_state" "读取更新状态文件" 35 "INFO"
+                Set-UpdateStatus "helper_started" "read_state" "读取更新状态文件" 35 "INFO"
 
                 $target    = Read-IniValue "Files" "target"
                 $newFile   = Read-IniValue "Files" "new_file"
@@ -705,36 +708,33 @@ class SelfUpdater:
                     throw "invalid file paths: target/new_file/backup_file must be different"
                 }
 
-                Set-UpdateStatus "replacing" "check_new_file" "检查新版本文件是否存在: $newFile" 40 "INFO"
+                Set-UpdateStatus "helper_started" "check_new_file" "检查新版本文件是否存在: $newFile" 40 "INFO"
                 if (!(Test-Path -LiteralPath $newFile)) {
                     throw "new file not found: $newFile"
                 }
 
                 if ($newSha256) {
-                    Set-UpdateStatus "replacing" "verify_new_file_hash" "校验新版本文件 SHA256" 45 "INFO"
+                    Set-UpdateStatus "helper_started" "verify_new_file_hash" "校验新版本文件 SHA256" 45 "INFO"
                     $actual = Get-SHA256 $newFile
                     if ($actual -ne $newSha256.ToLowerInvariant()) {
                         throw "new file SHA256 mismatch: expected $newSha256, got $actual"
                     }
                 }
 
-                if (Test-Path -LiteralPath $backup) {
-                    Set-UpdateStatus "replacing" "remove_old_backup" "删除旧备份文件: $backup" 50 "INFO"
-                    Remove-Item -LiteralPath $backup -Force -ErrorAction Stop
+                if (!(Test-Path -LiteralPath $target -PathType Leaf)) {
+                    throw "target not found: $target"
                 }
+                Set-UpdateStatus "helper_started" "move_target_to_backup" "备份当前程序: $target -> $backup" 55 "INFO"
+                Move-WithRetry $target $backup 60 $true
 
-                if (Test-Path -LiteralPath $target) {
-                    Set-UpdateStatus "replacing" "move_target_to_backup" "备份当前程序: $target -> $backup" 55 "INFO"
-                    Move-WithRetry $target $backup 60
-                }
-
+                # 只有本次备份成功后，才允许回滚使用该路径。
                 Set-UpdateStatus "replacing" "move_new_to_target" "替换为新版本: $newFile -> $target" 60 "INFO"
                 Move-WithRetry $newFile $target 60
 
                 Set-UpdateStatus "replacing" "replace_done" "文件替换完成" 65 "INFO"
                 exit 0
             } catch {
-                Set-UpdateStatus "failed_disabled" "replace_failed" "文件替换失败: $($_.Exception.Message)" 100 "ERROR"
+                Set-UpdateStatus "" "replace_failed" "文件替换失败: $($_.Exception.Message)" 100 "ERROR"
                 Write-Error $_.Exception.Message
                 exit 1
             }
@@ -744,7 +744,7 @@ class SelfUpdater:
         ps1_content = ps1_content.replace('{STATE_FILE}', self._ps_quote(paths['state_file']))
         ps1_content = ps1_content.replace('{LOG_FILE}', self._ps_quote(paths['log_file']))
 
-        paths['update_ps1'].write_text(ps1_content, encoding='utf-8-sig')
+        paths['update_ps1'].write_text(ps1_content, encoding='utf-8-sig', newline='\r\n')
 
     # ── 静态工具方法 ──
 
@@ -980,21 +980,27 @@ class SelfUpdater:
         backup_file = Path(state["backup_file"])
         target = Path(state["target"])
 
-        if not backup_file.exists():
+        # 只有进入 replacing 后才会替换目标，之前中断无需用旧备份覆盖当前程序。
+        if state["state"] in ("downloaded_verified", "helper_started") and target.is_file():
+            return state.transition("rollback_done")
+        if not backup_file.is_file():
             logger.critical(f"备份文件不存在: {backup_file}")
             return False
 
         try:
-            if target.exists():
-                target.unlink()
-            backup_file.rename(target)
+            # 即使备份与目标同卷，也要保留原备份直到回滚状态写入成功。
+            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+                staged = Path(temp.name)
+            try:
+                shutil.copy2(backup_file, staged)
+                staged.replace(target)
+            finally:
+                staged.unlink(missing_ok=True)
             logger.info(f"已回滚: {target}")
-            if state.transition("rollback_done"):
-                return True
-            # 文件已恢复旧版，回滚实质完成；仅 rollback_done 状态持久化失败。
-            # 返回 True 允许后续继续清理，避免将文件回滚成功误判为失败，
-            # 导致更新现场无限期残留。
-            logger.critical("文件已回滚，但 rollback_done 状态持久化失败，允许继续清理")
+            if not state.transition("rollback_done"):
+                logger.critical("回滚状态写入失败，已保留备份")
+                return False
+            backup_file.unlink(missing_ok=True)
             return True
         except OSError as e:
             logger.critical(f"回滚失败: {e}")

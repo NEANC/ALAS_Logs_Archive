@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 
+GUI_FILENAME = re.compile(r"\d{4}-\d{2}-\d{2}_gui\.txt")
+
 
 def delete_gui_files(target_folder: str, current_date: str, logger: logging.Logger) -> None:
     """删除目标文件夹中所有格式为 年-月-日_gui.txt 的文件（排除当日文件）
@@ -19,15 +21,13 @@ def delete_gui_files(target_folder: str, current_date: str, logger: logging.Logg
         logger.warning(f"目标文件夹不存在: {target_folder}")
         return
 
-    gui_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}_gui\b")
-    current_date_pattern = re.compile(rf"^{re.escape(current_date)}_gui\b")
     deleted_count = 0
 
     for filename in os.listdir(target_folder):
-        if not gui_pattern.match(filename):
+        if not GUI_FILENAME.fullmatch(filename):
             continue
 
-        if current_date_pattern.match(filename):
+        if filename == f"{current_date}_gui.txt":
             logger.debug(f"跳过当日文件: {filename}")
             continue
 

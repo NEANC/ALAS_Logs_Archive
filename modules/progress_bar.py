@@ -8,8 +8,6 @@ from tqdm import tqdm
 # ── 进度条颜色常量 ──
 BAR_FG = Style.BRIGHT + Fore.WHITE              # 进度条主体：白色加粗
 BAR_AUX = Fore.LIGHTBLACK_EX                    # 辅助信息：浅灰色
-BAR_OK = Fore.LIGHTGREEN_EX                     # 完成状态：亮绿色
-BAR_WARN = Style.BRIGHT + Fore.LIGHTYELLOW_EX   # 警告状态：亮黄色加粗
 BAR_ERR = Style.BRIGHT + Fore.LIGHTRED_EX       # 错误/失败：亮红色加粗
 BAR_RST = Style.RESET_ALL                       # 颜色重置
 
@@ -49,8 +47,3 @@ def make_byte_bar(total_bytes: int, desc: str) -> tqdm:
 def format_error(desc: str, reason: str) -> str:
     """格式化错误消息（亮红色加粗）"""
     return f"{BAR_ERR}{desc}: 失败 {reason}{BAR_RST}"
-
-
-def format_warn(msg: str) -> str:
-    """格式化警告消息（亮黄色加粗）"""
-    return f"{BAR_WARN}{msg}{BAR_RST}"
