@@ -11,7 +11,7 @@ import pytest
 import zstandard as zstd
 import os
 import tempfile
-import zipfile
+from modules.native_zip import zipfile
 
 from modules.zip_decompress import decompress_archive
 from modules.zip_compress import compress_file
@@ -148,9 +148,57 @@ class TestDecompressArchive:
                 assert f.read() == original_content
 
 
+@pytest.mark.parametrize("method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_nested_legacy_logs(tmp_path, method):
+    """逐条识别旧日志的多重压缩，保留普通前缀和原本就是压缩文件的附件。"""
+    archive = tmp_path / "logs.zip"
+    output = tmp_path / "output"
+    data = b"daily log\n" * 100
+    with zipfile.ZipFile(archive, "w", compression=method) as z:
+        z.writestr("old.txt", bz2.compress(bz2.compress(data)))
+        z.writestr("mixed.LOG", lzma.compress(zstd.compress(bz2.compress(data))))
+        z.writestr("empty.log", zstd.compress(bz2.compress(b"")))
+        z.writestr("prefix.log", bz2.compress(b"BZh9 hello world"))
+        z.writestr("data.bz2", bz2.compress(bz2.compress(data)))
+    decompress_archive(archive, output, logging.getLogger("test"))
+    assert (output / "old.txt").read_bytes() == (output / "mixed.LOG").read_bytes() == data
+    assert (output / "empty.log").read_bytes() == b""
+    assert (output / "prefix.log").read_bytes() == b"BZh9 hello world"
+    assert (output / "data.bz2").read_bytes() == bz2.compress(data)
+
+
+def test_nested_split_header_and_bounded_output(tmp_path, monkeypatch):
+    """内层头跨块时不能吞字节，最终输出仍按块限长。"""
+    from modules import native_zip, zip_decompress
+
+    monkeypatch.setattr(native_zip, "CHUNK_SIZE", 3)
+    archive = tmp_path / "split.zip"
+    data = b"same data\n" * 100
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("a.log", bz2.compress(lzma.compress(bz2.compress(data))))
+    with zipfile.ZipFile(archive) as z:
+        chunks = list(zip_decompress.iter_entry(z, z.getinfo("a.log"), allow_raw=False))
+    assert max(map(len, chunks)) <= 3
+    assert b"".join(chunks) == data
+
+
+def test_too_many_layers_do_not_publish(tmp_path):
+    """额外压缩超过层数上限时停止，不能留下半解压结果。"""
+    data = b"log"
+    for _ in range(9):
+        data = bz2.compress(data)
+    archive = tmp_path / "deep.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("a.log", data)
+    with pytest.raises(ValueError, match="层数"):
+        decompress_archive(archive, tmp_path, logging.getLogger("test"))
+    assert list(tmp_path.iterdir()) == [archive]
+
+
+@pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("compress", [bz2.compress, lzma.compress, zstd.compress])
 @pytest.mark.parametrize("damage", ["truncated", "trailing"])
-def test_incomplete_stream_keeps_existing_file(tmp_path, compress, damage):
+def test_incomplete_stream_keeps_existing_file(tmp_path, compress, damage, nested):
     """内部压缩流损坏时即使 ZIP 校验正常也不能覆盖旧文件。"""
     archive = tmp_path / "logs.zip"
     output = tmp_path / "output"
@@ -159,7 +207,8 @@ def test_incomplete_stream_keeps_existing_file(tmp_path, compress, damage):
     previous.write_bytes(b"original")
     data = compress(b"hello" * 100000)
     with zipfile.ZipFile(archive, "w") as z:
-        z.writestr(previous.name, data[:len(data) // 2] if damage == "truncated" else data + b"junk")
+        damaged = data[:len(data) // 2] if damage == "truncated" else data + b"junk"
+        z.writestr(previous.name, bz2.compress(damaged) if nested else damaged)
 
     with pytest.raises(ValueError):
         decompress_archive(archive, output, logging.getLogger("test"))

@@ -424,12 +424,16 @@ def main():
 
         mode_display = "增量" if config_mgr.archive_mode == "incremental" else "滚动"
         logger.info(f"归档模式: {mode_display}")
-        delete_gui_files(target_folder, current_date, logger)
-        delete_error_folder(target_folder, logger)
-        files_to_archive = get_files_to_archive(target_folder, current_date, logger)
-        create_archive(files_to_archive, config_mgr.archive_folder, config_mgr.archive_name_format,
+        def collect_logs():
+            """仅在处理上次未完成的发布和清理之后扫描本批日志。"""
+            delete_gui_files(target_folder, current_date, logger)
+            delete_error_folder(target_folder, logger)
+            return get_files_to_archive(target_folder, current_date, logger)
+
+        create_archive(collect_logs, config_mgr.archive_folder, config_mgr.archive_name_format,
                        config_mgr.compression_algorithm, config_mgr.compression_level,
-                       config_mgr.archive_mode, config_mgr.max_workers, CHUNK_SIZE, logger)
+                       config_mgr.archive_mode, config_mgr.max_workers, CHUNK_SIZE, logger,
+                       target_folder=target_folder)
     except KeyboardInterrupt:
         logger.warning("捕获到Ctrl+C，终止运行")
         sys.exit(130)
