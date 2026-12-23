@@ -43,7 +43,7 @@ a = Analysis(
         'modules.zip_decompress',
         'modules.alas_logger_processor',
     ],
-    hookspath=[],
+    hookspath=[os.path.join(current_dir, 'hooks')],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[

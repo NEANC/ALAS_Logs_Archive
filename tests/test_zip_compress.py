@@ -6,7 +6,8 @@
 import logging
 import os
 import tempfile
-import zipfile
+from modules.native_zip import zipfile
+from modules.archive_metadata import INDEX_NAME, META_NAME
 
 from modules import zip_compress as compress
 from modules.zip_decompress import decompress_archive
@@ -99,8 +100,7 @@ class TestCompressFile:
             assert name.endswith(".txt")
             assert orig_size == len(data)
             # 验证可以正确解压
-            import lzma
-            decompressed = lzma.decompress(compressed)
+            decompressed = zipfile.LZMADecompressor().decompress(compressed)
             assert decompressed == data
         finally:
             os.unlink(tmp_path)
@@ -119,8 +119,7 @@ class TestCompressFile:
             assert orig_size == len(data)
             assert len(compressed) < len(data)
             # 验证可以正确解压
-            import lzma
-            decompressed = lzma.decompress(compressed)
+            decompressed = zipfile.LZMADecompressor().decompress(compressed)
             assert decompressed == data
         finally:
             os.unlink(tmp_path)
@@ -196,7 +195,8 @@ class TestCreateArchive:
             create_archive(files, archive_dir, "测试归档.zip", "bzip2", 9, "scroll", 1, 8192, logger)
 
             # 验证归档文件存在
-            archives = os.listdir(archive_dir)
+            assert INDEX_NAME in os.listdir(archive_dir)
+            archives = [n for n in os.listdir(archive_dir) if n.endswith(".zip")]
             assert len(archives) == 1
             assert archives[0].startswith("20")  # 日期前缀
             assert archives[0].endswith(".zip")
@@ -273,6 +273,32 @@ def test_changed_after_compression(tmp_path, monkeypatch):
     assert path.read_bytes() == b"oldnew"
 
 
+def test_queued_log_growth_stays_within_input_budget(tmp_path, monkeypatch):
+    """排队后增长的日志不能绕过并发读取预算，也不能被清理。"""
+    import tracemalloc
+
+    source, archive = tmp_path / "live.log", tmp_path / "batch.zip"
+    source.write_bytes(b"old")
+    compress_file_now = compress.compress_file
+    monkeypatch.setattr(compress, "LARGE_FILE_THRESHOLD", 1024)
+
+    def grow_before_read(*args):
+        """模拟文件已按小文件分配给线程后被追加。"""
+        with source.open("ab") as stream:
+            stream.truncate(16 * 1024 * 1024)
+        return compress_file_now(*args)
+
+    monkeypatch.setattr(compress, "compress_file", grow_before_read)
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError):
+            archive_batch([source], archive)
+        assert tracemalloc.get_traced_memory()[1] < 4 * 1024 * 1024
+    finally:
+        tracemalloc.stop()
+    assert source.stat().st_size == 16 * 1024 * 1024 and not archive.exists()
+
+
 def test_corrupt_duplicate_tail(tmp_path):
     """完整比对重复条目，发现超过首块的损坏时保留源文件。"""
     archive = tmp_path / "a.zip"
@@ -304,15 +330,15 @@ def test_failed_write_preserves_old_archive(tmp_path, monkeypatch, large):
         path.write_bytes(b"more data")
     if large:
         monkeypatch.setattr(compress, "LARGE_FILE_THRESHOLD", 1)
-    real_open = zipfile.ZipFile.open
+    real_write = compress.write_member
 
-    def fail_second(z, name, mode="r", *args, **kwargs):
+    def fail_second(z, name, *args, **kwargs):
         """模拟第二个条目发生写入故障。"""
-        if mode == "w" and getattr(name, "filename", name) == "b.log":
+        if name == "b.log":
             raise OSError("disk full")
-        return real_open(z, name, mode, *args, **kwargs)
+        return real_write(z, name, *args, **kwargs)
 
-    monkeypatch.setattr(zipfile.ZipFile, "open", fail_second)
+    monkeypatch.setattr(compress, "write_member", fail_second)
     with pytest.raises(OSError):
         archive_batch(paths, archive)
     assert archive.read_bytes() == old
@@ -358,7 +384,8 @@ def test_parallel_input_budget(tmp_path, monkeypatch):
     archive = tmp_path / "batch.zip"
     archive_batch(paths, archive, workers=2)
     with zipfile.ZipFile(archive) as z:
-        assert all(info.extract_version >= 45 for info in z.infolist())
+        assert z.namelist()[0] == META_NAME
+        assert all(info.extract_version >= 45 for info in z.infolist()[1:])
 
 
 @pytest.mark.parametrize("large", [False, True])
@@ -375,7 +402,7 @@ def test_incremental_retry_reuses_only_its_own_numbered_entry(tmp_path, monkeypa
     log.write_bytes(b"new")
     archive_batch([log], archive)
     with zipfile.ZipFile(archive) as z:
-        assert set(z.namelist()) == {"日志.log", "日志_1.log", "日志_2.log"}
+        assert set(z.namelist()) == {META_NAME, "日志.log", "日志_1.log", "日志_2.log"}
     saved = archive.read_bytes()
     log.write_bytes(b"new")
     archive_batch([log], archive)
@@ -385,5 +412,5 @@ def test_incremental_retry_reuses_only_its_own_numbered_entry(tmp_path, monkeypa
     extra.write_bytes(b"additional")
     archive_batch([log, extra], archive)
     with zipfile.ZipFile(archive) as z:
-        assert len(z.infolist()) == 4
+        assert len(z.infolist()) == 5 and z.namelist().count(META_NAME) == 1
     assert not log.exists() and not extra.exists()
